@@ -1,5 +1,24 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AUDIO, GREEN, MODELS, NA_MODES, SHORT, NOT_MENTIONED, RED, WHITE, cell, deq, getFile, getJev, getJson, kindOf, mix, search, trimLoop } from './lib.js'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AUDIO,
+  MODELS,
+  NA_MODES,
+  NOT_MENTIONED,
+  PALETTE,
+  SHORT,
+  cell,
+  cellInk,
+  deq,
+  getFile,
+  getJev,
+  getJson,
+  kindOf,
+  mix,
+  readUrlState,
+  search,
+  trimLoop,
+  writeUrlState,
+} from './lib.js'
 
 const START_INSTR = 'instrumentation'
 // The audio Space only allows cross-origin reads from the project site; elsewhere play without the live waveform.
@@ -9,6 +28,7 @@ const LIVE_WAVE = typeof window !== 'undefined' && window.location.origin === 'h
 function useAudio() {
   const ref = useRef(null)
   const [s, setS] = useState({ idx: null, playing: false, loading: false, t: 0, dur: 30, error: false })
+
   function el() {
     if (ref.current) return ref.current
     const audio = new Audio()
@@ -23,7 +43,8 @@ function useAudio() {
     ref.current = { audio, ctx: null, analyser: null }
     return ref.current
   }
-  function wire(r) {  // Web Audio analyser for the live waveform; needs a user gesture and CORS
+
+  function wire(r) {
     if (!LIVE_WAVE || r.ctx) return
     try {
       r.ctx = new AudioContext()
@@ -31,556 +52,1991 @@ function useAudio() {
       r.analyser = r.ctx.createAnalyser()
       r.analyser.fftSize = 2048
       src.connect(r.analyser).connect(r.ctx.destination)
-    } catch { r.analyser = null }
+    } catch {
+      r.analyser = null
+    }
   }
+
   function toggle(idx, id) {
     const r = el()
     wire(r)
     r.ctx?.resume()
-    if (s.idx === idx) { r.audio.paused ? r.audio.play() : r.audio.pause(); return }
+    if (s.idx === idx) {
+      r.audio.paused ? r.audio.play() : r.audio.pause()
+      return
+    }
     r.audio.src = AUDIO(id)
     setS({ idx, playing: false, loading: true, t: 0, dur: 30, error: false })
     r.audio.play().catch(() => setS(p => ({ ...p, loading: false, error: true })))
   }
-  function stop() { const r = el(); r.audio.pause(); r.audio.removeAttribute('src'); setS({ idx: null, playing: false, loading: false, t: 0, dur: 30, error: false }) }
-  function seek(f) { const r = el(); if (r.audio.duration) r.audio.currentTime = f * r.audio.duration }
-  return { ...s, toggle, stop, seek, analyser: () => ref.current?.analyser }
+
+  function toggleCurrent() {
+    if (s.idx === null || !ref.current) return
+    const { audio } = ref.current
+    audio.paused ? audio.play().catch(() => {}) : audio.pause()
+  }
+
+  function stop() {
+    const r = el()
+    r.audio.pause()
+    r.audio.removeAttribute('src')
+    setS({ idx: null, playing: false, loading: false, t: 0, dur: 30, error: false })
+  }
+
+  function seek(f) {
+    const r = el()
+    if (r.audio.duration) r.audio.currentTime = Math.max(0, Math.min(1, f)) * r.audio.duration
+  }
+
+  return { ...s, toggle, toggleCurrent, stop, seek, analyser: () => ref.current?.analyser }
 }
 
-function Wave({ audio }) {
-  // Oscilloscope-style waveform: triggered on a rising zero crossing (no sideways jitter), low-passed into
-  // P points, and eased frame to frame; flattens smoothly on pause
-  const cv = useRef(null), playing = useRef(audio.playing)
+function Wave({ audio, theme }) {
+  const cv = useRef(null)
+  const playing = useRef(audio.playing)
+  const themeRef = useRef(theme)
   playing.current = audio.playing
+  themeRef.current = theme
+
   useEffect(() => {
     const a = audio.analyser()
-    if (!a) return
-    const ctx = cv.current.getContext('2d'), buf = new Float32Array(a.fftSize), P = 72, pts = new Float32Array(P)
-    const span = a.fftSize / 2  // samples shown after the trigger
+    if (!a || !cv.current) return
+    const ctx = cv.current.getContext('2d')
+    const buf = new Float32Array(a.fftSize)
+    const P = 72
+    const pts = new Float32Array(P)
+    const span = a.fftSize / 2
     let raf
     const draw = () => {
       raf = requestAnimationFrame(draw)
       a.getFloatTimeDomainData(buf)
       let t0 = 0
-      for (let k = 1; k < a.fftSize - span; k++) if (buf[k - 1] < 0 && buf[k] >= 0) { t0 = k; break }
+      for (let k = 1; k < a.fftSize - span; k++) {
+        if (buf[k - 1] < 0 && buf[k] >= 0) {
+          t0 = k
+          break
+        }
+      }
       const seg = span / P
       for (let p = 0; p < P; p++) {
         let m = 0
-        if (playing.current) { for (let k = 0; k < seg; k++) m += buf[t0 + Math.floor(p * seg) + k]; m /= seg }
+        if (playing.current) {
+          for (let k = 0; k < seg; k++) m += buf[t0 + Math.floor(p * seg) + k]
+          m /= seg
+        }
         pts[p] += (Math.max(-1, Math.min(1, m * 2.2)) - pts[p]) * 0.22
       }
-      const { width: w, height: h } = cv.current, mid = h / 2, x = p => (p / (P - 1)) * w, y = p => mid - pts[p] * (mid - 4)
+      const { width: w, height: h } = cv.current
+      const mid = h / 2
+      const x = p => (p / (P - 1)) * w
+      const y = p => mid - pts[p] * (mid - 4)
       ctx.clearRect(0, 0, w, h)
-      ctx.beginPath(); ctx.moveTo(0, y(0))
-      for (let p = 1; p < P; p++) ctx.quadraticCurveTo(x(p - 1), y(p - 1), (x(p - 1) + x(p)) / 2, (y(p - 1) + y(p)) / 2)
+      ctx.beginPath()
+      ctx.moveTo(0, y(0))
+      for (let p = 1; p < P; p++) {
+        ctx.quadraticCurveTo(x(p - 1), y(p - 1), (x(p - 1) + x(p)) / 2, (y(p - 1) + y(p)) / 2)
+      }
       ctx.lineTo(w, y(P - 1))
+      const rgb = themeRef.current === 'dark' ? '224,62,54' : '214,40,40'
       const g = ctx.createLinearGradient(0, 0, w, 0)
-      g.addColorStop(0, 'rgba(196,36,48,.25)'); g.addColorStop(.5, 'rgba(196,36,48,1)'); g.addColorStop(1, 'rgba(196,36,48,.25)')
-      ctx.strokeStyle = g; ctx.lineWidth = 3.5; ctx.lineJoin = ctx.lineCap = 'round'; ctx.stroke()
+      g.addColorStop(0, `rgba(${rgb},.2)`)
+      g.addColorStop(0.5, `rgba(${rgb},1)`)
+      g.addColorStop(1, `rgba(${rgb},.2)`)
+      ctx.strokeStyle = g
+      ctx.lineWidth = 2.5
+      ctx.lineJoin = ctx.lineCap = 'round'
+      ctx.stroke()
     }
     raf = requestAnimationFrame(draw)
     return () => cancelAnimationFrame(raf)
   }, [audio.idx])
-  return <canvas ref={cv} width={400} height={112} className="wave" aria-hidden="true" />
+
+  return <canvas ref={cv} width={320} height={64} className="wave" aria-hidden="true" />
 }
 
-/* ---------- small pieces ---------- */
-const genresOf = c => c.genres.slice(0, 3).join(' · ')
-function Meta({ C, i }) {
-  const c = C[i]
-  return (
-    <span className="meta">#{i + 1} · {genresOf(c)}
-      {c.sp && <> · <a className="sp" href={`https://open.spotify.com/track/${c.sp}`} target="_blank" rel="noopener noreferrer">Spotify ↗</a></>}
-    </span>
-  )
-}
-const PlayIcon = () => <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2v9.6a.6.6 0 0 0 .9.5l7.6-4.8a.6.6 0 0 0 0-1L5.9 2.7a.6.6 0 0 0-.9.5Z" fill="currentColor" /></svg>
-const PauseIcon = () => <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3" width="2.8" height="10" rx="1" fill="currentColor" /><rect x="9.2" y="3" width="2.8" height="10" rx="1" fill="currentColor" /></svg>
-function Play({ audio, i, C }) {
+/* ---------- icons ---------- */
+const PlayIcon = () => (
+  <svg viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M5 3.1v9.8a.5.5 0 0 0 .78.42l7.6-4.9a.5.5 0 0 0 0-.84l-7.6-4.9A.5.5 0 0 0 5 3.1Z" fill="currentColor" />
+  </svg>
+)
+const PauseIcon = () => (
+  <svg viewBox="0 0 16 16" aria-hidden="true">
+    <rect x="4" y="3" width="2.6" height="10" rx="0.6" fill="currentColor" />
+    <rect x="9.4" y="3" width="2.6" height="10" rx="0.6" fill="currentColor" />
+  </svg>
+)
+const ChevronIcon = ({ className = 'ico' }) => (
+  <svg className={className} viewBox="0 0 16 16" aria-hidden="true">
+    <path d="m4.25 6.25 3.75 3.75 3.75-3.75" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" />
+  </svg>
+)
+const ArrowLeftIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M9.75 3.75 5.5 8l4.25 4.25" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" />
+  </svg>
+)
+const ArrowRightIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M6.25 3.75 10.5 8l-4.25 4.25" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" />
+  </svg>
+)
+const SearchIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    <path d="m10.5 10.5 3 3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
+  </svg>
+)
+const SunIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <circle cx="8" cy="8" r="2.8" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="square" />
+  </svg>
+)
+const MoonIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M13 9.7A5.3 5.3 0 0 1 6.3 3a5.4 5.4 0 1 0 6.7 6.7Z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+  </svg>
+)
+const LinkIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M6.6 9.4 9.4 6.6M5.2 7.3 3.9 8.6a2.4 2.4 0 0 0 3.4 3.4l1.3-1.3M10.8 8.7l1.3-1.3a2.4 2.4 0 0 0-3.4-3.4L7.4 5.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+  </svg>
+)
+const ShuffleIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M2.5 5h2.2l5.6 6h3.2M11.7 9.2 13.5 11l-1.8 1.8M2.5 11h2.2l1.8-1.9M8.5 6.9 10.3 5h3.2M11.7 3.2 13.5 5l-1.8 1.8" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="square" />
+  </svg>
+)
+const CloseIcon = () => (
+  <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" />
+  </svg>
+)
+
+/* ---------- small shared primitives ---------- */
+const pad2 = n => String(n).padStart(2, '0')
+const genresOf = c => c.genres.slice(0, 3).join(', ')
+const fmtT = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
+const fmtDelta = d => `${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(3)}`
+
+function PlayButton({ audio, i, C, size = 'sm' }) {
   const on = audio.idx === i && (audio.playing || audio.loading)
   return (
-    <button className={`play ${on ? 'on' : ''}`} aria-label={`${on ? 'Pause' : 'Play'} track #${i + 1}`}
-      onClick={e => { e.stopPropagation(); audio.toggle(i, C[i].id) }}>
-      {audio.idx === i && audio.loading ? <span className="spin" /> : on ? <PauseIcon /> : <PlayIcon />}
+    <button
+      type="button"
+      className={`play ${size} ${on ? 'on' : ''}`}
+      aria-label={`${on ? 'Pause' : 'Play'} track #${i + 1}`}
+      onClick={e => {
+        e.stopPropagation()
+        audio.toggle(i, C[i].id)
+      }}
+    >
+      {audio.idx === i && audio.loading ? <span className="spin" aria-hidden="true" /> : on ? <PauseIcon /> : <PlayIcon />}
     </button>
   )
 }
-function Seg({ value, options, onChange, label }) {
+
+function Seg({ value, options, onChange, label, compact = false }) {
   return (
-    <div className="seg" role="group" aria-label={label}>
-      {options.map(([v, t]) => <button key={v} aria-pressed={value === v} onClick={() => onChange(v)}>{t}</button>)}
+    <div className={`seg ${compact ? 'compact' : ''}`} role="group" aria-label={label}>
+      {options.map(([v, t]) => (
+        <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}>
+          {t}
+        </button>
+      ))}
     </div>
   )
 }
 
+function SpotifyLink({ sp }) {
+  if (!sp) return null
+  return (
+    <a className="sp" href={`https://open.spotify.com/track/${sp}`} target="_blank" rel="noopener noreferrer">
+      Spotify ↗
+    </a>
+  )
+}
+
+/* ---------- hook: close on outside click or Escape ---------- */
+function useDismiss(open, ref, onClose) {
+  useEffect(() => {
+    if (!open) return
+    const onDown = e => {
+      if (ref.current && !ref.current.contains(e.target)) onClose()
+    }
+    const onKey = e => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open, ref, onClose])
+}
+
 /* ---------- app ---------- */
 export default function App() {
-  const [D, setD] = useState(null)  // { M, C, JEV }
+  const [D, setD] = useState(null) // { M, C, JEV }
   const [err, setErr] = useState(null)
   const [model, setModel] = useState(null)
   const [instr, setInstr] = useState(START_INSTR)
   const [view, setView] = useState('after')
   const [topView, setTopView] = useState('after')
+  const [rankSort, setRankSort] = useState('after') // 'after' | 'before' | 'delta'
   const [na, setNa] = useState('off')
   const [thr, setThr] = useState(null)
   const [slots, setSlots] = useState([])
   const [hover, setHover] = useState(null)
   const [pin, setPin] = useState(null)
-  const [tab, setTab] = useState('rank')
-  const [F, setF] = useState(null)  // { f0, f1, gens, llm } for (model, instr)
-  const [side, setSide] = useState(() => typeof window === 'undefined' || window.innerWidth > 900)
+  const [anchorSlot, setAnchorSlot] = useState(0)
+  const [tab, setTab] = useState('rank') // 'rank' | 'top'
+  const [F, setF] = useState(null) // { f0, f1, gens, llm, key }
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
+  const [pickerSlot, setPickerSlot] = useState(null) // slot index open in TrackPickerModal
+  const [theme, setTheme] = useState('light')
+  const [copied, setCopied] = useState(false)
   const audio = useAudio()
 
+  // Hydrate theme preference cleanly after mount (SSR-safe)
   useEffect(() => {
-    Promise.all([getJson('meta.json'), getJson('captions.json')]).then(async ([M, C]) => {
-      if (!M || !C) throw new Error('meta.json or captions.json is missing')
-      setD({ M, C, JEV: await getJev(M) })
-      setModel(M.models.includes('inbedder7b') ? 'inbedder7b' : M.models[0])
-      setSlots([0, 1, 2, 3, 4, 5, 6, 7].map(k => (k * 1237 + 11) % M.n))
-    }).catch(e => setErr(e.message))
+    try {
+      const saved = window.localStorage.getItem('steercond-theme')
+      const pref = saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      setTheme(pref)
+    } catch {
+      // keep light default
+    }
   }, [])
 
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    document.documentElement.dataset.theme = theme
+    try {
+      window.localStorage.setItem('steercond-theme', theme)
+    } catch {
+      // ignore
+    }
+  }, [theme])
+
+  // Boot: load metadata, captions, JEV, and hydrate URL state
+  useEffect(() => {
+    Promise.all([getJson('meta.json'), getJson('captions.json')])
+      .then(async ([M, C]) => {
+        if (!M || !C) throw new Error('meta.json or captions.json is missing')
+        const url = readUrlState()
+        const validInstrs = M.instructions.map(x => x[0]).filter(x => x !== 'none')
+        const initialModel =
+          url.model && M.models.includes(url.model)
+            ? url.model
+            : M.models.includes('inbedder7b')
+              ? 'inbedder7b'
+              : M.models[0]
+        const initialInstr = url.instr && validInstrs.includes(url.instr) ? url.instr : START_INSTR
+        const defaultSlots = [0, 1, 2, 3, 4, 5, 6, 7].map(k => (k * 1237 + 11) % M.n)
+        const initialSlots =
+          url.slots && url.slots.every(i => i < M.n) ? url.slots : defaultSlots
+
+        setD({ M, C, JEV: await getJev(M) })
+        setModel(initialModel)
+        setInstr(initialInstr)
+        if (url.view) setView(url.view)
+        if (url.na) setNa(url.na)
+        if (url.tab) setTab(url.tab)
+        setSlots(initialSlots)
+      })
+      .catch(e => setErr(e.message))
+  }, [])
+
+  // Sync URL query params as user explores
+  useEffect(() => {
+    if (!D || !model || !slots.length) return
+    writeUrlState({ model, instr, view, na, tab, slots })
+  }, [D, model, instr, view, na, tab, slots])
+
+  // Keep anchorSlot in range and follow pinned matrix row
+  useEffect(() => {
+    if (pin && pin.r < slots.length) setAnchorSlot(pin.r)
+  }, [pin, slots.length])
+
+  useEffect(() => {
+    if (slots.length && anchorSlot >= slots.length) setAnchorSlot(0)
+  }, [slots.length, anchorSlot])
+
+  // Load embeddings and diagnostics for (model, instr)
   useEffect(() => {
     if (!D || !model) return
     let live = true
     const { M } = D
-    const want = (m, i) => (M.gens[m] || []).includes(i) ? getJson(`gen/${m}/${i}.json`) : null
-    Promise.all([getFile(M, model, 'none'), getFile(M, model, instr), M.llm.includes(instr) ? getJson(`llm/${instr}.json`) : null,
-      want('inbedder7b', instr), want('inbedder7b_na', instr)])
-      .then(([f0, f1, llm, g, gna]) => { if (live) { setF({ f0, f1, llm, gens: { inbedder7b: g, inbedder7b_na: gna }, key: `${model}/${instr}` }); setPin(null) } })
+    const want = (m, i) => ((M.gens[m] || []).includes(i) ? getJson(`gen/${m}/${i}.json`) : null)
+    Promise.all([
+      getFile(M, model, 'none'),
+      getFile(M, model, instr),
+      M.llm.includes(instr) ? getJson(`llm/${instr}.json`) : null,
+      want('inbedder7b', instr),
+      want('inbedder7b_na', instr),
+    ])
+      .then(([f0, f1, llm, g, gna]) => {
+        if (live) {
+          setF({ f0, f1, llm, gens: { inbedder7b: g, inbedder7b_na: gna }, key: `${model}/${instr}` })
+          setPin(null)
+        }
+      })
       .catch(e => setErr(e.message))
-    return () => { live = false }
+    return () => {
+      live = false
+    }
   }, [D, model, instr])
 
-  const M = D?.M, C = D?.C, N = M?.n, K = M?.k, DIM = M?.dim
+  const M = D?.M
+  const C = D?.C
+  const N = M?.n
+  const K = M?.k
+  const DIM = M?.dim
+  const instrList = useMemo(() => (M ? M.instructions.filter(x => x[0] !== 'none') : []), [M])
+
+  // Global keyboard shortcuts: [ / ] cycle instructions, Cmd/Ctrl+K or / opens palette, Space toggles audio, Esc unpins
   useEffect(() => {
     if (!M) return
-    const order = M.instructions.map(x => x[0]).filter(x => x !== 'none')
+    const order = instrList.map(x => x[0])
     const onKey = e => {
-      if (e.target.closest?.('input, textarea, select') || (e.key !== '[' && e.key !== ']')) return
-      setInstr(cur => order[(order.indexOf(cur) + (e.key === ']' ? 1 : -1) + order.length) % order.length])
+      const inField = !!e.target.closest?.('input, textarea, select, [contenteditable]')
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen(v => !v)
+        return
+      }
+      if (inField) return
+      if (e.key === '/') {
+        e.preventDefault()
+        setPaletteOpen(true)
+      } else if (e.key === '[' || e.key === ']') {
+        setInstr(cur => order[(order.indexOf(cur) + (e.key === ']' ? 1 : -1) + order.length) % order.length])
+      } else if (e.key === 'Escape' && !paletteOpen && !aboutOpen && pickerSlot === null && pin) {
+        setPin(null)
+      } else if (e.key === ' ' && !e.target.closest?.('button, a') && audio.idx !== null) {
+        e.preventDefault()
+        audio.toggleCurrent()
+      }
     }
-    addEventListener('keydown', onKey)
-    return () => removeEventListener('keydown', onKey)
-  }, [M])
-  const ready = D && F && F.key === `${model}/${instr}`
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [M, instrList, paletteOpen, aboutOpen, pickerSlot, pin, audio.idx])
 
-  /* N/A */
-  const jevRow = useMemo(() => (D?.JEV && M.jev_order ? M.jev_order.indexOf(instr) : -1), [D, instr])
+  const ready = Boolean(D && F && F.key === `${model}/${instr}`)
+
+  /* N/A computation */
+  const jevRow = useMemo(() => (D?.JEV && M?.jev_order ? M.jev_order.indexOf(instr) : -1), [D, M, instr])
   const jevP = i => (jevRow < 0 ? null : D.JEV[jevRow * N + i] / 255)
   const appSim = i => (F?.f1?.app ? deq(F.f1.app[i], -1, 1) : null)
-  useEffect(() => {  // default confidence threshold: match JEV's N/A rate for this instruction, else the top 10 %
+
+  useEffect(() => {
     if (!ready || !F.f1.app) return setThr(null)
     const v = Array.from(F.f1.app, q => deq(q, -1, 1)).sort((x, y) => y - x)
     let rate = 0.1
-    if (jevRow >= 0) { let c = 0; for (let i = 0; i < N; i++) c += D.JEV[jevRow * N + i] < 128; rate = c / N }
+    if (jevRow >= 0) {
+      let c = 0
+      for (let i = 0; i < N; i++) c += D.JEV[jevRow * N + i] < 128
+      rate = c / N
+    }
     setThr(v[Math.min(N - 1, Math.max(0, Math.round(rate * N) - 1))])
-  }, [ready, F, jevRow])
+  }, [ready, F, jevRow, N, D])
+
   const isNA = i => {
     if (!ready || na === 'off') return false
-    if (na === 'jev') { const p = jevP(i); return p !== null && p < 0.5 }
-    if (na === 'anchor') { const a = appSim(i); return a !== null && thr !== null && a >= thr }
+    if (na === 'jev') {
+      const p = jevP(i)
+      return p !== null && p < 0.5
+    }
+    if (na === 'anchor') {
+      const a = appSim(i)
+      return a !== null && thr !== null && a >= thr
+    }
     if (na === 'none') return !!F.gens.inbedder7b_na && /^none\b/i.test(F.gens.inbedder7b_na[i])
     if (na === 'llm') return !!F.llm && NOT_MENTIONED.test(F.llm[i])
     return false
   }
-  const naCount = useMemo(() => { if (!ready || na === 'off') return 0; let c = 0; for (let i = 0; i < N; i++) c += isNA(i); return c }, [ready, na, thr, F])
-  const avail = D ? { jev: !!D.JEV, anchor: Object.values(M.files).some(f => f.app), none: !!(M.gens.inbedder7b_na || []).length, llm: !!M.llm.length } : {}
 
-  if (err) return <div className="boot"><p>Could not load data: {err}</p></div>
-  if (!D) return <div className="boot"><span className="spin dark" /><p>Loading the probe…</p></div>
+  const naCount = useMemo(() => {
+    if (!ready || na === 'off') return 0
+    let c = 0
+    for (let i = 0; i < N; i++) c += isNA(i)
+    return c
+  }, [ready, na, thr, F, N])
+
+  const avail = D
+    ? {
+        jev: !!D.JEV,
+        anchor: Object.values(M.files).some(f => f.app),
+        none: !!(M.gens.inbedder7b_na || []).length,
+        llm: !!M.llm.length,
+      }
+    : {}
+
+  if (err) {
+    return (
+      <div className="boot">
+        <p>Could not load probe data: {err}</p>
+      </div>
+    )
+  }
+  if (!D) {
+    return (
+      <div className="boot">
+        <span className="spin" aria-hidden="true" />
+        <p>Loading the probe…</p>
+      </div>
+    )
+  }
 
   const I = M.instructions.find(x => x[0] === instr)
+  const instrPos = instrList.findIndex(x => x[0] === instr)
+  const stepInstr = delta => {
+    const next = instrList[(instrPos + delta + instrList.length) % instrList.length]
+    if (next) setInstr(next[0])
+  }
   const info = key => M.files[`${model}/${key}`]
   const sim = (f, a, b) => cell(f, DIM, a, b)
 
-  function facts(i) {
+  function copyLink() {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return
+    navigator.clipboard.writeText(window.location.href).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    }).catch(() => {})
+  }
+
+  function renderFacts(i) {
     if (!ready) return null
-    const p = jevP(i), a = appSim(i), g = model.startsWith('inbedder') ? F.gens[model] : null
+    const p = jevP(i)
+    const a = appSim(i)
+    const g = model.startsWith('inbedder') ? F.gens[model] : null
+    const naFlag = isNA(i)
+    if (!naFlag && !g && !F.llm && p === null && a === null) return null
     return (
       <dl className="facts">
-        {isNA(i) && <div className="na-line">Not applicable to this instruction</div>}
-        {g && <div><dt>InBedder</dt><dd>{trimLoop(g[i])}</dd></div>}
-        {F.llm && <div><dt>LLM</dt><dd>{F.llm[i]}</dd></div>}
-        {p !== null && <div><dt>P(answerable)</dt><dd className="num">{p.toFixed(2)}</dd></div>}
-        {a !== null && <div><dt>Null-caption sim</dt><dd className="num">{a.toFixed(2)}</dd></div>}
+        {naFlag && (
+          <div className="fact-na">
+            <dt>Status</dt>
+            <dd>Not applicable to this instruction</dd>
+          </div>
+        )}
+        {g && (
+          <div>
+            <dt>InBedder</dt>
+            <dd>{trimLoop(g[i])}</dd>
+          </div>
+        )}
+        {F.llm && (
+          <div>
+            <dt>LLM extract</dt>
+            <dd>{F.llm[i]}</dd>
+          </div>
+        )}
+        {p !== null && (
+          <div>
+            <dt>P(answerable)</dt>
+            <dd className="num">{p.toFixed(2)}</dd>
+          </div>
+        )}
+        {a !== null && (
+          <div>
+            <dt>Null-caption sim</dt>
+            <dd className="num">{a.toFixed(2)}</dd>
+          </div>
+        )}
       </dl>
     )
   }
 
-  return (
-    <div className={`app ${side ? 'open' : 'closed'}`}>
-      <Sidebar {...{ M, model, setModel, instr, setInstr, na, setNa, avail, naCount, thr, setThr, fi: info(instr), hasApp: !!F?.f1?.app && ready, close: () => setSide(false) }} />
-      <div className="scrim" onClick={() => setSide(false)} />
-      <main className="main">
-        <div className="topbar">
-          <button className="icon" aria-label={side ? 'Hide controls' : 'Show controls'} aria-expanded={side} onClick={() => setSide(!side)}>
-            <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="3" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M7 3v12" stroke="currentColor" strokeWidth="1.5" /></svg>
-          </button>
-          <span className="crumb">{MODELS[model]?.[0] || model}</span>
-          <span className="crumb muted">{ready ? `${N.toLocaleString()} captions` : 'Loading…'}</span>
-        </div>
+  const activePair = pin || hover
 
-        <section className="headline" aria-live="polite">
-          <p className="eyebrow">{kindOf(I[3])} · {I[2]}</p>
-          <InstrPicker {...{ M, instr, setInstr }} />
+  return (
+    <div className={`shell ${audio.idx !== null ? 'has-audio' : ''}`}>
+      <a className="skip-link" href="#workspace">
+        Skip to workspace
+      </a>
+
+      <TopBar
+        M={M}
+        model={model}
+        setModel={setModel}
+        na={na}
+        setNa={setNa}
+        avail={avail}
+        naCount={naCount}
+        thr={thr}
+        setThr={setThr}
+        fi={info(instr)}
+        hasApp={!!F?.f1?.app && ready}
+        theme={theme}
+        toggleTheme={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
+        copied={copied}
+        copyLink={copyLink}
+        openAbout={() => setAboutOpen(true)}
+      />
+
+      <main id="workspace" className="page">
+        <section className="hero" aria-live="polite">
+          <div className="hero-main">
+            <div className="hero-meta">
+              <span className="kind-pill">{kindOf(I[3])}</span>
+              <span className="hero-sub-sep" aria-hidden="true">/</span>
+              <span className="num hero-idx">
+                {pad2(instrPos + 1)} of {pad2(instrList.length)}
+              </span>
+              {!ready && <span className="loading-note">Updating embeddings…</span>}
+            </div>
+            <button
+              type="button"
+              className="hero-trigger"
+              aria-haspopup="dialog"
+              aria-expanded={paletteOpen}
+              onClick={() => setPaletteOpen(true)}
+            >
+              <h1>{I[1]}</h1>
+              <ChevronIcon className="hero-chev" />
+            </button>
+            <p className="hero-question">{I[2]}</p>
+          </div>
+
+          <div className="hero-controls">
+            <div className="stepper" role="group" aria-label="Step through instructions">
+              <button type="button" className="step-btn" aria-label="Previous instruction ([)" title="Previous instruction ([)" onClick={() => stepInstr(-1)}>
+                <ArrowLeftIcon />
+              </button>
+              <button type="button" className="step-btn" aria-label="Next instruction (])" title="Next instruction (])" onClick={() => stepInstr(1)}>
+                <ArrowRightIcon />
+              </button>
+            </div>
+            <button type="button" className="cmd-btn" onClick={() => setPaletteOpen(true)}>
+              <SearchIcon />
+              <span>Instructions</span>
+              <kbd>/</kbd>
+            </button>
+          </div>
         </section>
 
-        <section className="stage" aria-label="Similarity matrix">
-          <div className="stage-head">
-            <Seg label="Matrix view" value={view} onChange={setView} options={[['before', 'Plain'], ['after', 'Instructed'], ['delta', 'Change']]} />
-            {ready && <Legend view={view} fi={info(view === 'before' ? 'none' : instr)} />}
-          </div>
-          <div className="scroller">
-            <div className="board">
-              <Slots {...{ C, slots, setSlots, act: pin || hover, audio, setPin }} />
-              {ready ? <Grid {...{ slots, view, F, sim, isNA, info, instr, pin, setPin, setHover, act: pin || hover }} /> : <div className="grid-wait"><span className="spin dark" /></div>}
+        <section className="workspace-split" aria-label="Similarity matrix and pair inspector">
+          <div className="matrix-pane">
+            <div className="pane-bar">
+              <Seg
+                label="Matrix view"
+                value={view}
+                onChange={setView}
+                options={[
+                  ['before', 'Plain'],
+                  ['after', 'Instructed'],
+                  ['delta', 'Change'],
+                ]}
+              />
+              {ready && <Legend view={view} fi={info(view === 'before' ? 'none' : instr)} theme={theme} />}
+            </div>
+
+            <div className="matrix-scroller">
+              <div className="board">
+                <Slots
+                  C={C}
+                  slots={slots}
+                  setSlots={setSlots}
+                  act={activePair}
+                  audio={audio}
+                  setPin={setPin}
+                  anchorSlot={anchorSlot}
+                  onSelectAnchor={setAnchorSlot}
+                  onOpenPicker={setPickerSlot}
+                />
+                {ready ? (
+                  <Grid
+                    slots={slots}
+                    view={view}
+                    F={F}
+                    sim={sim}
+                    isNA={isNA}
+                    info={info}
+                    instr={instr}
+                    pin={pin}
+                    setPin={setPin}
+                    setHover={setHover}
+                    act={activePair}
+                    theme={theme}
+                  />
+                ) : (
+                  <div className="grid-wait">
+                    <span className="spin" aria-hidden="true" />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="matrix-foot">
+              <div className="foot-actions">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => setSlots([...slots, Math.floor(Math.random() * N)])}
+                >
+                  + Add track
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    setSlots(slots.map(() => Math.floor(Math.random() * N)))
+                    setPin(null)
+                    setHover(null)
+                  }}
+                >
+                  <ShuffleIcon />
+                  <span>Shuffle {slots.length}</span>
+                </button>
+              </div>
+              <span className="foot-stat num">
+                {slots.length} / {N.toLocaleString()} tracks
+              </span>
             </div>
           </div>
-          <div className="slot-actions">
-            <button className="text" onClick={() => setSlots([...slots, Math.floor(Math.random() * N)])}>Add caption</button>
-            <button className="text" onClick={() => { setSlots(slots.map(() => Math.floor(Math.random() * N))); setPin(null) }}>Shuffle</button>
-          </div>
+
+          <PairInspector
+            ready={ready}
+            C={C}
+            slots={slots}
+            act={activePair}
+            pinned={!!pin}
+            unpin={() => setPin(null)}
+            F={F}
+            sim={sim}
+            info={info}
+            instr={instr}
+            model={model}
+            na={na}
+            naCount={naCount}
+            N={N}
+            renderFacts={renderFacts}
+            audio={audio}
+          />
         </section>
 
-        {ready && <Lists {...{ C, M, K, N, F, slots, pin, instr, I, tab, setTab, topView, setTopView, sim, info, facts, audio }} />}
+        {ready && (
+          <Analysis
+            C={C}
+            K={K}
+            N={N}
+            F={F}
+            slots={slots}
+            anchorSlot={anchorSlot}
+            setAnchorSlot={setAnchorSlot}
+            instr={instr}
+            I={I}
+            tab={tab}
+            setTab={setTab}
+            topView={topView}
+            setTopView={setTopView}
+            rankSort={rankSort}
+            setRankSort={setRankSort}
+            sim={sim}
+            info={info}
+            renderFacts={renderFacts}
+            audio={audio}
+          />
+        )}
       </main>
 
-      {ready && <Panels {...{ C, slots, act: pin || hover, pinned: !!pin, unpin: () => setPin(null), F, sim, instr, facts, audio }} />}
-      {audio.idx !== null && <NowPlaying {...{ audio, C }} />}
-    </div>
-  )
-}
-
-function InstrPicker({ M, instr, setInstr }) {
-  const [open, setOpen] = useState(false)
-  const [q, setQ] = useState('')
-  const ref = useRef(null)
-  const I = M.instructions.find(x => x[0] === instr)
-  useEffect(() => {
-    if (!open) return
-    const close = e => { if (!ref.current?.contains(e.target)) setOpen(false) }
-    const esc = e => e.key === 'Escape' && setOpen(false)
-    document.addEventListener('mousedown', close); addEventListener('keydown', esc)
-    return () => { document.removeEventListener('mousedown', close); removeEventListener('keydown', esc) }
-  }, [open])
-  const match = x => !q || `${x[1]} ${x[2]} ${SHORT[x[0]] || ''}`.toLowerCase().includes(q.toLowerCase())
-  const groups = M.instructions.filter(x => x[0] !== 'none' && match(x)).reduce((g, x) => ((g[kindOf(x[3])] ||= []).push(x), g), {})
-  const pick = iid => { setInstr(iid); setOpen(false); setQ('') }
-  return (
-    <div className="picker" ref={ref}>
-      <button className="picker-btn" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <h1 key={instr}>{I[1]}</h1>
-        <svg className="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
-      </button>
-      {open && (
-        <div className="menu" role="listbox" aria-label="Instructions">
-          <input autoFocus placeholder="Filter instructions" value={q} onChange={e => setQ(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') { const first = Object.values(groups)[0]?.[0]; if (first) pick(first[0]) } }} />
-          <div className="menu-list">
-            {Object.entries(groups).map(([g, xs]) => (
-              <div key={g}>
-                <h4>{g}</h4>
-                {xs.map(x => (
-                  <button key={x[0]} role="option" aria-selected={x[0] === instr} onClick={() => pick(x[0])}>
-                    <span>{x[1]}</span><small>{x[2]}</small>
-                  </button>
-                ))}
-              </div>
-            ))}
-            {!Object.keys(groups).length && <p className="meta">No instruction matches.</p>}
-          </div>
-        </div>
+      {paletteOpen && (
+        <InstrPalette
+          M={M}
+          instr={instr}
+          setInstr={iid => {
+            setInstr(iid)
+            setPaletteOpen(false)
+          }}
+          close={() => setPaletteOpen(false)}
+        />
       )}
+
+      {pickerSlot !== null && slots[pickerSlot] !== undefined && (
+        <TrackPickerModal
+          C={C}
+          slotNum={pickerSlot + 1}
+          currentIdx={slots[pickerSlot]}
+          audio={audio}
+          onChoose={trackIdx => {
+            setSlots(prev => prev.map((x, k) => (k === pickerSlot ? trackIdx : x)))
+            setPickerSlot(null)
+          }}
+          close={() => setPickerSlot(null)}
+        />
+      )}
+
+      {aboutOpen && <AboutDrawer M={M} N={N} close={() => setAboutOpen(false)} />}
+
+      {audio.idx !== null && <NowPlaying audio={audio} C={C} theme={theme} />}
     </div>
   )
 }
 
-function Legend({ view, fi }) {
-  if (!fi) return null
-  const delta = view === 'delta', m = delta ? Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) : 0
+/* ---------- Top Utility Bar ---------- */
+function TopBar({
+  M,
+  model,
+  setModel,
+  na,
+  setNa,
+  avail,
+  naCount,
+  thr,
+  setThr,
+  fi,
+  hasApp,
+  theme,
+  toggleTheme,
+  copied,
+  copyLink,
+  openAbout,
+}) {
+  const [teacherOpen, setTeacherOpen] = useState(false)
+  const [naOpen, setNaOpen] = useState(false)
+  const teacherRef = useRef(null)
+  const naRef = useRef(null)
+
+  useDismiss(teacherOpen, teacherRef, () => setTeacherOpen(false))
+  useDismiss(naOpen, naRef, () => setNaOpen(false))
+
+  const activeNaLabel = NA_MODES.find(x => x[0] === na)?.[1] || 'Off'
+  const fmt = x => (x == null ? '–' : x.toFixed(2))
+
   return (
-    <div className="legend" title={delta ? 'Change in cosine from adding the instruction' : 'Cosine, min to max over the whole dataset'}>
+    <header className="topbar">
+      <div className="topbar-inner">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true" />
+          <span className="brand-name">Conditional Similarity Probe</span>
+        </div>
+
+        {/* Inline teacher switcher on wide viewports */}
+        <div className="teacher-inline" role="group" aria-label="Teacher model">
+          {M.models.map(k => (
+            <button
+              key={k}
+              type="button"
+              className="teacher-tab"
+              aria-pressed={k === model}
+              title={MODELS[k]?.[1]}
+              onClick={() => setModel(k)}
+            >
+              {MODELS[k]?.[0] || k}
+            </button>
+          ))}
+        </div>
+
+        {/* Compact teacher dropdown on narrow viewports */}
+        <div className="popover-wrap teacher-compact" ref={teacherRef}>
+          <button
+            type="button"
+            className="util-btn"
+            aria-haspopup="listbox"
+            aria-expanded={teacherOpen}
+            onClick={() => setTeacherOpen(v => !v)}
+          >
+            <span className="util-k">Teacher</span>
+            <span className="util-v">{MODELS[model]?.[0] || model}</span>
+            <ChevronIcon />
+          </button>
+          {teacherOpen && (
+            <div className="popover popover-left" role="listbox" aria-label="Teacher model">
+              {M.models.map(k => (
+                <button
+                  key={k}
+                  type="button"
+                  role="option"
+                  className="pop-option"
+                  aria-selected={k === model}
+                  onClick={() => {
+                    setModel(k)
+                    setTeacherOpen(false)
+                  }}
+                >
+                  <span className="pop-title">{MODELS[k]?.[0] || k}</span>
+                  <span className="pop-desc">{MODELS[k]?.[1]}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="topbar-right">
+          {/* N/A Filter Popover */}
+          <div className="popover-wrap" ref={naRef}>
+            <button
+              type="button"
+              className={`util-btn ${na !== 'off' ? 'active' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={naOpen}
+              onClick={() => setNaOpen(v => !v)}
+            >
+              <span className="util-k">N/A</span>
+              <span className="util-v">{activeNaLabel}</span>
+              {na !== 'off' && <span className="util-count num">{naCount.toLocaleString()}</span>}
+              <ChevronIcon />
+            </button>
+
+            {naOpen && (
+              <div className="popover popover-right na-pop" role="dialog" aria-label="Not applicable filter">
+                <div className="pop-head">
+                  <span>Not applicable filter</span>
+                  {na !== 'off' && <span className="num pop-badge">{naCount.toLocaleString()} masked</span>}
+                </div>
+                <div className="pop-list">
+                  {NA_MODES.map(([v, t, desc]) => {
+                    const off = v !== 'off' && !avail[v]
+                    return (
+                      <button
+                        key={v}
+                        type="button"
+                        className="pop-option"
+                        aria-pressed={na === v}
+                        disabled={off}
+                        onClick={() => setNa(v)}
+                      >
+                        <span className="pop-title">{t}</span>
+                        <span className="pop-desc">{off ? 'Not computed for this dataset' : desc}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {na === 'anchor' && hasApp && thr !== null && (
+                  <label className="slider">
+                    <span className="slider-row">
+                      <span>Null-caption threshold</span>
+                      <b className="num">{thr.toFixed(3)}</b>
+                    </span>
+                    <input
+                      type="range"
+                      min={fi.anchor_lo}
+                      max={fi.anchor_hi}
+                      step="0.001"
+                      value={thr}
+                      onChange={e => setThr(+e.target.value)}
+                    />
+                  </label>
+                )}
+
+                <div className="pop-metrics">
+                  <div className="pop-metrics-title">N/A detection AUROC</div>
+                  <dl className="mini">
+                    <div>
+                      <dt>Confidence vs JEV</dt>
+                      <dd className="num">{fmt(fi?.auroc_anchor_vs_jev)}</dd>
+                    </div>
+                    <div>
+                      <dt>Confidence vs LLM</dt>
+                      <dd className="num">{fmt(fi?.auroc_anchor_vs_llm)}</dd>
+                    </div>
+                    <div>
+                      <dt>JEV vs LLM</dt>
+                      <dd className="num">{fmt(fi?.auroc_jev_vs_llm)}</dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button type="button" className="util-btn" onClick={copyLink} aria-label="Copy shareable link">
+            <LinkIcon />
+            <span className="hide-sm">{copied ? 'Copied' : 'Share'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+          >
+            {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+          </button>
+
+          <button type="button" className="util-btn" onClick={openAbout}>
+            About
+          </button>
+        </div>
+      </div>
+    </header>
+  )
+}
+
+/* ---------- Command Palette for Instructions ---------- */
+function InstrPalette({ M, instr, setInstr, close }) {
+  const [q, setQ] = useState('')
+  const [activeIdx, setActiveIdx] = useState(0)
+  const inputRef = useRef(null)
+  const listRef = useRef(null)
+
+  const filtered = useMemo(() => {
+    const query = q.trim().toLowerCase()
+    return M.instructions.filter(x => {
+      if (x[0] === 'none') return false
+      if (!query) return true
+      return `${x[1]} ${x[2]} ${SHORT[x[0]] || ''} ${kindOf(x[3])}`.toLowerCase().includes(query)
+    })
+  }, [M, q])
+
+  const grouped = useMemo(() => {
+    const map = []
+    const byKind = new Map()
+    filtered.forEach((x, flatIdx) => {
+      const k = kindOf(x[3])
+      if (!byKind.has(k)) {
+        const arr = []
+        byKind.set(k, arr)
+        map.push([k, arr])
+      }
+      byKind.get(k).push({ item: x, flatIdx })
+    })
+    return map
+  }, [filtered])
+
+  useEffect(() => {
+    setActiveIdx(0)
+  }, [q])
+
+  useEffect(() => {
+    inputRef.current?.focus()
+    const onKey = e => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [close])
+
+  useEffect(() => {
+    const activeEl = listRef.current?.querySelector(`[data-flat-idx="${activeIdx}"]`)
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [activeIdx])
+
+  return (
+    <div className="modal-scrim" onMouseDown={e => e.target === e.currentTarget && close()}>
+      <div className="palette" role="dialog" aria-modal="true" aria-label="Choose instruction">
+        <div className="palette-input-row">
+          <SearchIcon />
+          <input
+            ref={inputRef}
+            type="text"
+            value={q}
+            placeholder="Filter 30 musical instructions…"
+            aria-label="Filter musical instructions"
+            onChange={e => setQ(e.target.value)}
+            onKeyDown={e => {
+              if (!filtered.length) return
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setActiveIdx(i => (i + 1) % filtered.length)
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveIdx(i => (i - 1 + filtered.length) % filtered.length)
+              } else if (e.key === 'Enter') {
+                e.preventDefault()
+                setInstr(filtered[activeIdx][0])
+              }
+            }}
+          />
+          <button type="button" className="icon-btn sm" aria-label="Close instruction picker" onClick={close}>
+            <CloseIcon />
+          </button>
+        </div>
+
+        <div className="palette-list" ref={listRef} role="listbox" aria-label="Instructions">
+          {grouped.map(([group, rows]) => (
+            <div key={group} className="palette-group">
+              <div className="palette-group-title">{group}</div>
+              {rows.map(({ item: x, flatIdx }) => (
+                <button
+                  key={x[0]}
+                  type="button"
+                  role="option"
+                  data-flat-idx={flatIdx}
+                  aria-selected={x[0] === instr}
+                  className={`palette-item ${flatIdx === activeIdx ? 'focused' : ''}`}
+                  onMouseEnter={() => setActiveIdx(flatIdx)}
+                  onClick={() => setInstr(x[0])}
+                >
+                  <div className="palette-item-top">
+                    <span className="palette-title">{x[1]}</span>
+                    <span className="palette-short">{SHORT[x[0]] || ''}</span>
+                  </div>
+                  <span className="palette-q">{x[2]}</span>
+                </button>
+              ))}
+            </div>
+          ))}
+          {!filtered.length && <p className="palette-empty">No instruction matches “{q}”.</p>}
+        </div>
+
+        <div className="palette-foot">
+          <span>
+            <kbd>↑</kbd> <kbd>↓</kbd> navigate
+          </span>
+          <span>
+            <kbd>↵</kbd> select
+          </span>
+          <span>
+            <kbd>[</kbd> <kbd>]</kbd> step anytime
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ---------- Legend ---------- */
+function Legend({ view, fi, theme }) {
+  if (!fi) return null
+  const pal = PALETTE[theme] || PALETTE.light
+  const delta = view === 'delta'
+  const m = delta ? Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) : 0
+  const bg = delta
+    ? `linear-gradient(90deg, rgb(${pal.loss}), rgb(${pal.zero}), rgb(${pal.gain}))`
+    : `linear-gradient(90deg, rgb(${pal.zero}), rgb(${pal.high}))`
+
+  return (
+    <div
+      className="legend"
+      title={delta ? 'Change in cosine similarity from adding the instruction' : 'Cosine range across the dataset'}
+    >
       <span className="num">{delta ? `−${m.toFixed(2)}` : fi.lo.toFixed(2)}</span>
-      <i style={{ background: delta ? `linear-gradient(90deg,rgb(${RED}),#fff,rgb(${GREEN}))` : `linear-gradient(90deg,#fff,rgb(${RED}))` }} />
+      <i style={{ background: bg }} aria-hidden="true" />
       <span className="num">{delta ? `+${m.toFixed(2)}` : fi.hi.toFixed(2)}</span>
     </div>
   )
 }
 
-function Sidebar({ M, model, setModel, instr, setInstr, na, setNa, avail, naCount, thr, setThr, fi, hasApp, close }) {
-  const groups = M.instructions.filter(x => x[0] !== 'none').reduce((g, x) => ((g[kindOf(x[3])] ||= []).push(x), g), {})
-  const fmt = x => (x == null ? '–' : x.toFixed(2))
+/* ---------- Track Specimen Rail ---------- */
+function Slots({ C, slots, setSlots, act, audio, setPin, anchorSlot, onSelectAnchor, onOpenPicker }) {
   return (
-    <aside className="side" aria-label="Controls">
-      <div className="brand">
-        <span className="mark" aria-hidden="true" />
-        <span>Similarity probe</span>
-        <button className="icon only-mobile" aria-label="Close controls" onClick={close}>✕</button>
+    <div className="slots">
+      <div className="slots-head">
+        <span>Tracks</span>
+        <span className="slots-hint">Click to swap</span>
       </div>
+      {slots.map((idx, r) => (
+        <SlotRow
+          key={r}
+          C={C}
+          idx={idx}
+          r={r}
+          n={slots.length}
+          act={act}
+          isAnchor={anchorSlot === r}
+          audio={audio}
+          onSelectAnchor={() => onSelectAnchor(r)}
+          onOpenPicker={() => onOpenPicker(r)}
+          set={i => setSlots(slots.map((x, k) => (k === r ? i : x)))}
+          remove={() => {
+            setSlots(slots.filter((_, k) => k !== r))
+            setPin(null)
+          }}
+        />
+      ))}
+    </div>
+  )
+}
 
-      <div className="sec">
-        <h3>Teacher</h3>
-        {M.models.map(k => (
-          <button key={k} className="row" aria-pressed={k === model} onClick={() => setModel(k)}>
-            <span>{MODELS[k]?.[0] || k}</span><small>{MODELS[k]?.[1]}</small>
+function SlotRow({ C, idx, r, n, act, isAnchor, audio, onSelectAnchor, onOpenPicker, set, remove }) {
+  const isRow = act && act.r === r
+  const isCol = act && act.c === r
+  const cls = isRow ? 'row-on' : isCol ? 'col-on' : ''
+
+  return (
+    <div className={`slot ${cls}`}>
+      <button
+        type="button"
+        className={`slot-idx num ${isAnchor ? 'anchor' : ''}`}
+        title={`Use track ${pad2(r + 1)} as ranking anchor`}
+        aria-label={`Set row ${r + 1} as anchor track`}
+        onClick={onSelectAnchor}
+      >
+        {pad2(r + 1)}
+      </button>
+
+      <PlayButton audio={audio} i={idx} C={C} />
+
+      <button
+        type="button"
+        className="slot-specimen"
+        aria-haspopup="dialog"
+        title={C[idx].caption}
+        onClick={onOpenPicker}
+      >
+        <span className="slot-cap">{C[idx].caption}</span>
+        <span className="slot-meta">
+          <span className="num">#{idx + 1}</span> · {genresOf(C[idx])}
+        </span>
+      </button>
+
+      <div className="slot-acts">
+        <button
+          type="button"
+          className="slot-act-btn"
+          title="Swap for random track"
+          aria-label={`Randomize track ${r + 1}`}
+          onClick={() => set(Math.floor(Math.random() * C.length))}
+        >
+          <ShuffleIcon />
+        </button>
+        {n > 2 && (
+          <button
+            type="button"
+            className="slot-act-btn"
+            title="Remove track"
+            aria-label={`Remove track ${r + 1}`}
+            onClick={remove}
+          >
+            <CloseIcon />
           </button>
-        ))}
-      </div>
-
-      <div className="sec">
-        <h3>Instruction <kbd>[</kbd><kbd>]</kbd></h3>
-        {Object.entries(groups).map(([g, xs]) => (
-          <div key={g} className="group">
-            <h4>{g}</h4>
-            {xs.map(([iid, s]) => (
-              <button key={iid} className="row" aria-pressed={iid === instr} title={s} onClick={() => setInstr(iid)}><span>{SHORT[iid] || s}</span></button>
-            ))}
-          </div>
-        ))}
-      </div>
-
-      <div className="sec">
-        <h3>Not applicable {na !== 'off' && <em>{naCount.toLocaleString()}</em>}</h3>
-        {NA_MODES.map(([v, t, s]) => {
-          const off = v !== 'off' && !avail[v]
-          return (
-            <button key={v} className="row" aria-pressed={na === v} disabled={off} title={off ? 'Not computed for this data' : s} onClick={() => setNa(v)}>
-              <span>{t}</span>
-            </button>
-          )
-        })}
-        {na === 'anchor' && hasApp && thr !== null && (
-          <label className="slider">
-            <span>Threshold <b className="num">{thr.toFixed(3)}</b></span>
-            <input type="range" min={fi.anchor_lo} max={fi.anchor_hi} step="0.001" value={thr} onChange={e => setThr(+e.target.value)} />
-          </label>
         )}
-        <dl className="mini">
-          <div><dt>Confidence vs JEV</dt><dd className="num">{fmt(fi?.auroc_anchor_vs_jev)}</dd></div>
-          <div><dt>Confidence vs LLM</dt><dd className="num">{fmt(fi?.auroc_anchor_vs_llm)}</dd></div>
-          <div><dt>JEV vs LLM</dt><dd className="num">{fmt(fi?.auroc_jev_vs_llm)}</dd></div>
-        </dl>
-        <p className="foot">AUROC of N/A detection for this teacher and instruction.</p>
+      </div>
+    </div>
+  )
+}
+
+/* ---------- Track Finder Modal (Zero-Clipping Replacement Picker) ---------- */
+function TrackPickerModal({ C, slotNum, currentIdx, audio, onChoose, close }) {
+  const [q, setQ] = useState('')
+  const [sel, setSel] = useState(0)
+  const inputRef = useRef(null)
+  const listRef = useRef(null)
+
+  const hits = useMemo(() => {
+    if (!q.trim()) {
+      return Array.from({ length: 12 }, (_, k) => (currentIdx + k * 137 + 1) % C.length)
+    }
+    return search(C, q)
+  }, [q, C, currentIdx])
+
+  useEffect(() => {
+    setSel(0)
+  }, [q])
+
+  useEffect(() => {
+    inputRef.current?.focus()
+    const onKey = e => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [close])
+
+  useEffect(() => {
+    const el = listRef.current?.querySelector(`[data-hit-idx="${sel}"]`)
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [sel])
+
+  return (
+    <div className="modal-scrim" onMouseDown={e => e.target === e.currentTarget && close()}>
+      <div className="palette" role="dialog" aria-modal="true" aria-label={`Replace track ${slotNum}`}>
+        <div className="palette-input-row">
+          <SearchIcon />
+          <input
+            ref={inputRef}
+            type="text"
+            value={q}
+            placeholder={`Replace slot ${pad2(slotNum)} — search 2,000 tracks by words, genre, or #id…`}
+            aria-label={`Search replacement for slot ${slotNum}`}
+            onChange={e => setQ(e.target.value)}
+            onKeyDown={e => {
+              if (!hits.length) return
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setSel(s => (s + 1) % hits.length)
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setSel(s => (s - 1 + hits.length) % hits.length)
+              } else if (e.key === 'Enter') {
+                e.preventDefault()
+                onChoose(hits[sel])
+              }
+            }}
+          />
+          <button type="button" className="icon-btn sm" aria-label="Close track finder" onClick={close}>
+            <CloseIcon />
+          </button>
+        </div>
+
+        <div className="palette-list" ref={listRef} role="listbox" aria-label="Matching tracks">
+          {!q.trim() && <div className="palette-group-title">Suggestions</div>}
+          {hits.length ? (
+            hits.map((i, k) => (
+              <div
+                key={i}
+                data-hit-idx={k}
+                className={`track-hit-row ${k === sel ? 'focused' : ''} ${i === currentIdx ? 'current' : ''}`}
+                onMouseEnter={() => setSel(k)}
+              >
+                <PlayButton audio={audio} i={i} C={C} />
+                <button type="button" role="option" aria-selected={i === currentIdx} className="track-hit-btn" onClick={() => onChoose(i)}>
+                  <span className="slot-hit-meta">
+                    <span className="num">#{i + 1}</span> · {genresOf(C[i])}
+                  </span>
+                  <span className="slot-hit-cap">{C[i].caption}</span>
+                </button>
+              </div>
+            ))
+          ) : (
+            <p className="palette-empty">No track matches every word in “{q}”.</p>
+          )}
+        </div>
+
+        <div className="palette-foot">
+          <span>
+            <kbd>↑</kbd> <kbd>↓</kbd> navigate
+          </span>
+          <span>
+            <kbd>↵</kbd> select track
+          </span>
+          <span>Click play to preview before swapping</span>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ---------- Similarity Matrix Grid ---------- */
+function Grid({ slots, view, F, sim, isNA, info, instr, pin, setPin, setHover, act, theme }) {
+  const gridRef = useRef(null)
+  const n = slots.length
+  const delta = view === 'delta'
+  const fi = info(view === 'before' ? 'none' : instr)
+  const pal = PALETTE[theme] || PALETTE.light
+
+  const value = (a, b) =>
+    view === 'before'
+      ? sim(F.f0, a, b)
+      : view === 'after'
+        ? sim(F.f1, a, b)
+        : sim(F.f1, a, b) - sim(F.f0, a, b)
+
+  const colorOf = v => {
+    if (delta) {
+      const m = Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) || 1
+      const t = Math.max(-1, Math.min(1, v / m))
+      return t >= 0 ? mix(pal.zero, pal.gain, t) : mix(pal.zero, pal.loss, -t)
+    }
+    const span = fi.hi - fi.lo || 1
+    const t = Math.max(0, Math.min(1, (v - fi.lo) / span))
+    return mix(pal.zero, pal.high, t)
+  }
+
+  function moveFocus(r, c, dr, dc) {
+    let nr = r + dr
+    let nc = c + dc
+    while (nr >= 0 && nr < n && nc >= 0 && nc < n) {
+      if (nc < nr && slots[nr] !== slots[nc]) {
+        const target = gridRef.current?.querySelector(`button[data-r="${nr}"][data-c="${nc}"]`)
+        if (target) {
+          target.focus()
+          return
+        }
+      }
+      nr += dr
+      nc += dc
+    }
+  }
+
+  const cells = []
+  for (let c = 0; c < n; c++) {
+    cells.push(
+      <div key={`h${c}`} className={`col-h num ${act && act.c === c ? 'on' : ''}`}>
+        {pad2(c + 1)}
+      </div>
+    )
+  }
+
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const key = `${r}-${c}`
+      if (c > r) {
+        cells.push(<div key={key} className="c-empty" aria-hidden="true" />)
+        continue
+      }
+      if (slots[r] === slots[c]) {
+        cells.push(
+          <div key={key} className="c-diag" aria-hidden="true">
+            <span />
+          </div>
+        )
+        continue
+      }
+
+      const pinned = Boolean(pin && pin.r === r && pin.c === c)
+      const inCross = Boolean(act && (act.r === r || act.c === c) && !(act.r === r && act.c === c))
+      const naCell = isNA(slots[r]) || isNA(slots[c])
+
+      const onKeyDown = e => {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault()
+          moveFocus(r, c, -1, 0)
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault()
+          moveFocus(r, c, 1, 0)
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault()
+          moveFocus(r, c, 0, -1)
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault()
+          moveFocus(r, c, 0, 1)
+        }
+      }
+
+      if (naCell) {
+        cells.push(
+          <button
+            key={key}
+            type="button"
+            data-r={r}
+            data-c={c}
+            aria-pressed={pinned}
+            aria-label={`Tracks ${r + 1} and ${c + 1}, not applicable`}
+            className={`c na ${pinned ? 'pin' : ''} ${inCross ? 'cross' : ''}`}
+            onMouseEnter={() => setHover({ r, c })}
+            onFocus={() => setHover({ r, c })}
+            onClick={() => setPin(pinned ? null : { r, c })}
+            onKeyDown={onKeyDown}
+          >
+            N/A
+          </button>
+        )
+        continue
+      }
+
+      const v = value(slots[r], slots[c])
+      const col = colorOf(v)
+      const txt = delta ? (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2).slice(1) : v.toFixed(2)
+      cells.push(
+        <button
+          key={key}
+          type="button"
+          data-r={r}
+          data-c={c}
+          aria-pressed={pinned}
+          aria-label={`Tracks ${r + 1} and ${c + 1}, ${delta ? 'change' : 'similarity'} ${v.toFixed(3)}`}
+          className={`c num ${pinned ? 'pin' : ''} ${inCross ? 'cross' : ''}`}
+          style={{ backgroundColor: `rgb(${col})`, color: cellInk(col, theme) }}
+          onMouseEnter={() => setHover({ r, c })}
+          onFocus={() => setHover({ r, c })}
+          onClick={() => setPin(pinned ? null : { r, c })}
+          onKeyDown={onKeyDown}
+        >
+          {txt}
+        </button>
+      )
+    }
+  }
+
+  return (
+    <div
+      ref={gridRef}
+      className="mgrid"
+      style={{ gridTemplateColumns: `repeat(${n}, var(--cell))` }}
+      onMouseLeave={() => setHover(null)}
+    >
+      {cells}
+    </div>
+  )
+}
+
+/* ---------- Dual-Point Shift Track (Plain -> Instructed) ---------- */
+function ShiftTrack({ v0, v1, lo, hi }) {
+  const span = hi - lo || 1
+  const p0 = Math.max(0, Math.min(100, ((v0 - lo) / span) * 100))
+  const p1 = Math.max(0, Math.min(100, ((v1 - lo) / span) * 100))
+  const left = Math.min(p0, p1)
+  const width = Math.max(1.5, Math.abs(p1 - p0))
+  const up = v1 >= v0
+  return (
+    <div className="shift-track" aria-hidden="true">
+      <div className="shift-rail" />
+      <div className={`shift-seg ${up ? 'up' : 'down'}`} style={{ left: `${left}%`, width: `${width}%` }} />
+      <span className="shift-dot plain" style={{ left: `${p0}%` }} />
+      <span className={`shift-dot instr ${up ? 'up' : 'down'}`} style={{ left: `${p1}%` }} />
+    </div>
+  )
+}
+
+/* ---------- Docked Pair Inspector ---------- */
+function PairInspector({
+  ready,
+  C,
+  slots,
+  act,
+  pinned,
+  unpin,
+  F,
+  sim,
+  info,
+  instr,
+  model,
+  na,
+  naCount,
+  N,
+  renderFacts,
+  audio,
+}) {
+  const fi0 = info('none')
+  const fi1 = info(instr)
+
+  if (!ready || !act || slots[act.r] === undefined || slots[act.c] === undefined) {
+    return (
+      <aside className="inspector inspector-idle" aria-label="Pair inspector">
+        <div className="insp-head">
+          <span className="insp-kicker">Pair inspector</span>
+          <span className="insp-status">Idle</span>
+        </div>
+
+        <p className="insp-prompt">
+          Hover any matrix cell to inspect a pair of tracks side by side, or click a cell to pin it for audio comparison.
+        </p>
+
+        {fi1 && (
+          <dl className="insp-summary">
+            <div>
+              <dt>Teacher</dt>
+              <dd>{MODELS[model]?.[0] || model}</dd>
+            </div>
+            <div>
+              <dt>Instructed range</dt>
+              <dd className="num">
+                {fi1.lo.toFixed(2)} – {fi1.hi.toFixed(2)}
+              </dd>
+            </div>
+            {fi1.dlo != null && fi1.dhi != null && (
+              <div>
+                <dt>Cosine shift range</dt>
+                <dd className="num">
+                  {fi1.dlo < 0 ? `−${Math.abs(fi1.dlo).toFixed(2)}` : fi1.dlo.toFixed(2)} to +{fi1.dhi.toFixed(2)}
+                </dd>
+              </div>
+            )}
+            <div>
+              <dt>N/A mask</dt>
+              <dd className="num">
+                {na === 'off' ? 'Off' : `${naCount.toLocaleString()} / ${N.toLocaleString()}`}
+              </dd>
+            </div>
+          </dl>
+        )}
+      </aside>
+    )
+  }
+
+  const a = slots[act.r]
+  const b = slots[act.c]
+  const v0 = sim(F.f0, a, b)
+  const v1 = sim(F.f1, a, b)
+  const d = v1 - v0
+  const lo = Math.min(fi0.lo, fi1.lo)
+  const hi = Math.max(fi0.hi, fi1.hi)
+
+  return (
+    <aside className={`inspector ${pinned ? 'pinned' : ''}`} aria-label="Pair inspector">
+      <div className="insp-head">
+        <span className="insp-kicker">
+          Pair <span className="num">{pad2(act.r + 1)}</span> × <span className="num">{pad2(act.c + 1)}</span>
+        </span>
+        {pinned ? (
+          <button type="button" className="insp-unpin" onClick={unpin}>
+            Pinned · Release
+          </button>
+        ) : (
+          <span className="insp-status">Click cell to pin</span>
+        )}
+      </div>
+
+      <div className="insp-scores">
+        <div className="insp-score-row">
+          <div className="score-pair">
+            <span className="score-lbl">Plain</span>
+            <span className="num score-plain">{v0.toFixed(3)}</span>
+          </div>
+          <span className="score-arrow" aria-hidden="true">→</span>
+          <div className="score-pair">
+            <span className="score-lbl">Instructed</span>
+            <strong className="num score-instr">{v1.toFixed(3)}</strong>
+          </div>
+          <span className={`delta ${d >= 0 ? 'up' : 'down'}`}>{fmtDelta(d)}</span>
+        </div>
+        <ShiftTrack v0={v0} v1={v1} lo={lo} hi={hi} />
+        <div className="shift-bounds num">
+          <span>{lo.toFixed(2)}</span>
+          <span>dataset cosine scale</span>
+          <span>{hi.toFixed(2)}</span>
+        </div>
+      </div>
+
+      <div className="insp-tracks">
+        {[
+          [act.r, a, 'row'],
+          [act.c, b, 'col'],
+        ].map(([slotIdx, trackIdx, role]) => (
+          <article key={`${role}-${trackIdx}`} className="insp-track">
+            <div className="insp-track-head">
+              <span className={`slot-chip ${role} num`}>{pad2(slotIdx + 1)}</span>
+              <PlayButton audio={audio} i={trackIdx} C={C} />
+              <span className="insp-track-meta">
+                <span className="num">#{trackIdx + 1}</span> · {genresOf(C[trackIdx])}
+              </span>
+              <SpotifyLink sp={C[trackIdx].sp} />
+            </div>
+            <p className="insp-caption">{C[trackIdx].caption}</p>
+            {renderFacts(trackIdx)}
+          </article>
+        ))}
       </div>
     </aside>
   )
 }
 
-function Slots({ C, slots, setSlots, act, audio, setPin }) {
-  return (
-    <div className="slots">
-      {slots.map((idx, r) => <Slot key={r} {...{ C, idx, r, n: slots.length, act, audio, set: i => setSlots(slots.map((x, k) => (k === r ? i : x))),
-        remove: () => { setSlots(slots.filter((_, k) => k !== r)); setPin(null) } }} />)}
-    </div>
-  )
-}
+/* ---------- Analysis Section: Unified Rank Shift & Nearest in Dataset ---------- */
+function Analysis({
+  C,
+  K,
+  N,
+  F,
+  slots,
+  anchorSlot,
+  setAnchorSlot,
+  instr,
+  I,
+  tab,
+  setTab,
+  topView,
+  setTopView,
+  rankSort,
+  setRankSort,
+  sim,
+  info,
+  renderFacts,
+  audio,
+}) {
+  const [expanded, setExpanded] = useState(() => new Set())
+  const [anchorOpen, setAnchorOpen] = useState(false)
 
-function Slot({ C, idx, r, n, act, audio, set, remove }) {
-  const [q, setQ] = useState(null)  // null = not searching
-  const [sel, setSel] = useState(0)
-  const hits = useMemo(() => (q ? search(C, q) : []), [q])
-  const choose = i => { set(i); setQ(null) }
-  const cls = act && act.r === r ? 'row-on' : act && act.c === r ? 'col-on' : ''
-  return (
-    <div className={`slot ${cls}`}>
-      <span className="n">{r + 1}</span>
-      <Play {...{ audio, i: idx, C }} />
-      <div className="txt">
-        <input type="text" aria-label={`Caption ${r + 1}, type to search`} value={q ?? C[idx].caption}
-          onFocus={e => e.target.select()} onChange={e => { setQ(e.target.value); setSel(0) }} onBlur={() => setQ(null)}
-          onKeyDown={e => {
-            if (q === null) return
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setSel((sel + (e.key === 'ArrowDown' ? 1 : hits.length - 1)) % Math.max(1, hits.length)) }
-            else if (e.key === 'Enter' && hits.length) { e.preventDefault(); choose(hits[sel]); e.target.blur() }
-            else if (e.key === 'Escape') e.target.blur()
-          }} />
-        <span className="g">#{idx + 1} · {genresOf(C[idx])}</span>
-      </div>
-      <div className="acts">
-        <button title="Random caption" aria-label="Random caption" onClick={() => set(Math.floor(Math.random() * C.length))}>⟳</button>
-        {n > 2 && <button title="Remove" aria-label="Remove caption" onClick={remove}>✕</button>}
-      </div>
-      {q && (
-        <div className="pop">
-          {hits.length ? hits.map((i, k) => (
-            <div key={i} className={k === sel ? 'on' : ''} onMouseDown={e => { e.preventDefault(); choose(i) }}>
-              <span className="g">#{i + 1} · {genresOf(C[i])}</span><br />{C[i].caption.slice(0, 170)}…
-            </div>
-          )) : <div className="g">No caption matches every word</div>}
-        </div>
-      )}
-    </div>
-  )
-}
+  const r = Math.min(anchorSlot, slots.length - 1)
+  const a = slots[r]
+  const i0 = info('none')
+  const i1 = info(instr)
+  const scaleLo = Math.min(i0.lo, i1.lo)
+  const scaleHi = Math.max(i0.hi, i1.hi)
 
-function Grid({ slots, view, F, sim, isNA, info, instr, pin, setPin, setHover, act }) {
-  const n = slots.length, delta = view === 'delta'
-  const fi = info(view === 'before' ? 'none' : instr)
-  const value = (a, b) => (view === 'before' ? sim(F.f0, a, b) : view === 'after' ? sim(F.f1, a, b) : sim(F.f1, a, b) - sim(F.f0, a, b))
-  const color = v => {
-    if (delta) { const m = Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)), t = Math.max(-1, Math.min(1, v / m)); return [t >= 0 ? mix(WHITE, GREEN, t) : mix(WHITE, RED, -t), Math.abs(t)] }
-    const t = Math.max(0, Math.min(1, (v - fi.lo) / (fi.hi - fi.lo))); return [mix(WHITE, RED, t), t]
+  const toggleExpand = id => {
+    setExpanded(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
   }
-  const cells = []
-  for (let c = 0; c < n; c++) cells.push(<div key={`h${c}`} className={`h ${act && act.c === c ? 'on' : ''}`}>{c + 1}</div>)
-  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
-    const key = `${r}-${c}`
-    if (c > r) { cells.push(<div key={key} />); continue }
-    if (slots[r] === slots[c]) { cells.push(<div key={key} className="c d" />); continue }
-    const pinned = pin && pin.r === r && pin.c === c
-    const handlers = { 'data-r': r, 'data-c': c, onMouseEnter: () => setHover({ r, c }), onClick: () => setPin(pinned ? null : { r, c }) }
-    if (isNA(slots[r]) || isNA(slots[c])) { cells.push(<div key={key} className={`c na ${pinned ? 'pin' : ''}`} {...handlers}>N/A</div>); continue }
-    const v = value(slots[r], slots[c]), [col, t] = color(v)
-    const txt = delta ? (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2).slice(1) : v.toFixed(2)
-    cells.push(<div key={key} className={`c ${pinned ? 'pin' : ''}`} {...handlers} style={{ background: `rgb(${col})`, color: t > 0.55 ? '#fff' : '#111318' }}>{txt}</div>)
-  }
-  return <div className="mgrid" style={{ gridTemplateColumns: `repeat(${n}, var(--cell))` }} onMouseLeave={() => setHover(null)}>{cells}</div>
-}
 
-function Panels({ C, slots, act, pinned, unpin, F, sim, instr, facts, audio }) {
-  const gC = useRef(null), gR = useRef(null)
-  const place = () => {
-    if (!act || !gC.current) return
-    const el = document.querySelector(`.mgrid .c[data-r="${act.r}"][data-c="${act.c}"]`)
-    if (!el) return
-    const r = el.getBoundingClientRect(), vw = innerWidth, vh = innerHeight, pad = 12
-    const cw = gC.current.offsetWidth, ch = gC.current.offsetHeight, rw = gR.current.offsetWidth, rh = gR.current.offsetHeight
-    const cx = Math.min(Math.max(8, r.left), vw - cw - 8), cy = Math.max(8, r.top - ch - pad)
-    let rx = r.right + pad, ry = Math.max(cy + ch + pad, Math.min(r.top, vh - rh - 8))
-    if (rx + rw > vw - 8) rx = Math.max(8, r.left - rw - pad)
-    if (ry + rh > vh - 8) ry = Math.max(8, vh - rh - 8)
-    Object.assign(gC.current.style, { left: `${cx}px`, top: `${cy}px` })
-    Object.assign(gR.current.style, { left: `${rx}px`, top: `${ry}px` })
-  }
-  useLayoutEffect(place)
-  useEffect(() => {
-    if (!pinned) return
-    const onKey = e => e.key === 'Escape' && unpin()
-    addEventListener('scroll', place, { passive: true }); addEventListener('keydown', onKey)
-    return () => { removeEventListener('scroll', place); removeEventListener('keydown', onKey) }
-  })
-  if (!act || slots[act.r] === undefined || slots[act.c] === undefined) return null
-  const a = slots[act.r], b = slots[act.c], v0 = sim(F.f0, a, b), v1 = sim(F.f1, a, b), d = v1 - v0
-  const panel = (ref, i, chip, color, extra) => (
-    <div ref={ref} className={`glass ${pinned ? 'pinned' : ''}`}>
-      {pinned && <button className="close" aria-label="Unpin" onClick={unpin}>✕</button>}
-      <div className="tag"><span className="chip" style={{ background: color }}>{chip}</span>{pinned && <Play {...{ audio, i, C }} />}<Meta C={C} i={i} /></div>
-      {extra}
-      <p>{C[i].caption}</p>
-      {facts(i)}
-    </div>
-  )
-  return (
-    <>
-      {panel(gC, b, act.c + 1, 'var(--ink)', <div className="vals"><span>{v0.toFixed(3)}</span>→<b>{v1.toFixed(3)}</b><span className={`delta ${d >= 0 ? 'up' : 'down'}`}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(3)}</span></div>)}
-      {panel(gR, a, act.r + 1, 'var(--accent)')}
-    </>
-  )
-}
-
-function Lists({ C, M, K, N, F, slots, pin, instr, I, tab, setTab, topView, setTopView, sim, info, facts, audio }) {
-  const r = Math.min(pin ? pin.r : 0, slots.length - 1), a = slots[r], i0 = info('none'), i1 = info(instr)
-  const item = (rank, i, score, lohi, extra) => (
-    <li key={i} className="item">
-      <span className="rkc"><span className="rk">{rank}</span><Play {...{ audio, i, C }} /></span>
-      <div className="cap"><p>{C[i].caption}</p><Meta C={C} i={i} />{facts(i)}</div>
-      <div className="score"><b>{score.toFixed(3)}</b><span className="bar"><i style={{ width: `${Math.max(2, Math.min(100, (100 * (score - lohi.lo)) / (lohi.hi - lohi.lo)))}%` }} /></span>{extra}</div>
-    </li>
-  )
-  const chg = (d, was, rank) => (
-    <>
-      <span className={`delta ${d >= 0 ? 'up' : 'down'}`}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(3)}</span>
-      {was === rank ? <span className="moved">same rank</span> : <span className={`moved ${was > rank ? 'up' : 'down'}`}>{was > rank ? '▲' : '▼'} was #{was}</span>}
-    </>
-  )
-  const source = (
-    <div className="source">
-      <span className="chip">{r + 1}</span><Play {...{ audio, i: a, C }} />
-      <div><span className="label">{pin ? `Row ${r + 1}` : `Row ${r + 1} · click a cell to change`}</span><p>{C[a].caption}</p><Meta C={C} i={a} />{facts(a)}</div>
-    </div>
-  )
-  let body
-  if (tab === 'rank') {
+  // Unified Rank Shift rows for the other tracks in the current matrix
+  const rankRows = useMemo(() => {
     const pool = [...new Set(slots)].filter(b => b !== a)
-    const o0 = [...pool].sort((x, y) => sim(F.f0, a, y) - sim(F.f0, a, x)), o1 = [...pool].sort((x, y) => sim(F.f1, a, y) - sim(F.f1, a, x))
-    const p0 = new Map(o0.map((b, i) => [b, i + 1]))
-    body = (
-      <div className="panel">{source}
-        <div className="two">
-          <div><div className="colhead"><b>Plain</b><span>no instruction</span></div><ol>{o0.map((b, i) => item(i + 1, b, sim(F.f0, a, b), i0))}</ol></div>
-          <div><div className="colhead"><b>Instructed</b><span>{SHORT[instr] || I[1]}</span></div><ol>{o1.map((b, i) => item(i + 1, b, sim(F.f1, a, b), i1, chg(sim(F.f1, a, b) - sim(F.f0, a, b), p0.get(b), i + 1)))}</ol></div>
-        </div>
-      </div>
-    )
-  } else if (tab === 'top') {
-    let list = []
-    if (topView === 'before') for (let k = 0; k < K; k++) { const b = F.f0.idx[a * K + k]; list.push(item(k + 1, b, deq(F.f0.sim[a * K + k], i0.lo, i0.hi), i0)) }
-    else {
+    const o0 = [...pool].sort((x, y) => sim(F.f0, a, y) - sim(F.f0, a, x))
+    const o1 = [...pool].sort((x, y) => sim(F.f1, a, y) - sim(F.f1, a, x))
+    const r0 = new Map(o0.map((b, idx) => [b, idx + 1]))
+    const r1 = new Map(o1.map((b, idx) => [b, idx + 1]))
+    const rows = pool.map(b => {
+      const s0 = sim(F.f0, a, b)
+      const s1 = sim(F.f1, a, b)
+      return {
+        b,
+        s0,
+        s1,
+        d: s1 - s0,
+        rank0: r0.get(b),
+        rank1: r1.get(b),
+        move: r0.get(b) - r1.get(b),
+      }
+    })
+    if (rankSort === 'before') rows.sort((x, y) => y.s0 - x.s0)
+    else if (rankSort === 'delta') rows.sort((x, y) => Math.abs(y.d) - Math.abs(x.d))
+    else rows.sort((x, y) => y.s1 - x.s1)
+    return rows
+  }, [slots, a, F, rankSort])
+
+  // Exact Top-10 nearest neighbors across all 2,000 tracks
+  const topRows = useMemo(() => {
+    if (tab !== 'top') return []
+    const out = []
+    if (topView === 'before') {
+      for (let k = 0; k < K; k++) {
+        const b = F.f0.idx[a * K + k]
+        const s0 = deq(F.f0.sim[a * K + k], i0.lo, i0.hi)
+        out.push({ rank: k + 1, b, score: s0, lohi: i0, d: null, was: null })
+      }
+    } else {
       const row0 = new Float32Array(N)
       for (let c = 0; c < N; c++) row0[c] = c === a ? -Infinity : sim(F.f0, a, c)
       for (let k = 0; k < K; k++) {
-        const j = a * K + k, b = F.f1.idx[j], s1 = deq(F.f1.sim[j], i1.lo, i1.hi), s0 = row0[b]
+        const j = a * K + k
+        const b = F.f1.idx[j]
+        const s1 = deq(F.f1.sim[j], i1.lo, i1.hi)
+        const s0 = row0[b]
         let was = 1
         for (let c = 0; c < N; c++) was += row0[c] > s0
-        list.push(item(k + 1, b, s1, i1, chg(s1 - s0, was, k + 1)))
+        out.push({ rank: k + 1, b, score: s1, s0, lohi: i1, d: s1 - s0, was })
       }
     }
-    body = (
-      <div className="panel">
-        <div className="row-between">
-          <Seg label="Top 10 view" value={topView} onChange={setTopView} options={[['before', 'Plain'], ['after', 'Instructed']]} />
-        </div>
-        {source}<ol>{list}</ol>
-      </div>
-    )
-  } else body = <div className="panel"><About M={M} N={N} /></div>
+    return out
+  }, [tab, topView, K, N, F, a, i0, i1])
+
   return (
-    <section className="lists">
-      <div className="tabs" role="tablist">
-        {[['rank', 'Ranking'], ['top', 'Nearest in dataset'], ['about', 'About']].map(([t, l]) => (
-          <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>{l}</button>
-        ))}
+    <section className="analysis" aria-label="Track rankings">
+      <div className="analysis-head">
+        <div className="tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={tab === 'rank'} onClick={() => setTab('rank')}>
+            Rank shift
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'top'} onClick={() => setTab('top')}>
+            Nearest in dataset
+          </button>
+        </div>
+
+        <div className="anchor-picker" role="group" aria-label="Anchor track slot">
+          <span className="anchor-label">Anchor</span>
+          {slots.map((_, idx) => (
+            <button
+              key={idx}
+              type="button"
+              className="anchor-pill num"
+              aria-pressed={idx === r}
+              onClick={() => setAnchorSlot(idx)}
+            >
+              {pad2(idx + 1)}
+            </button>
+          ))}
+        </div>
       </div>
-      {body}
+
+      {/* Compact expandable anchor track summary */}
+      <div className={`anchor-banner ${anchorOpen ? 'open' : ''}`}>
+        <div className="anchor-banner-top">
+          <span className="slot-chip row num">{pad2(r + 1)}</span>
+          <PlayButton audio={audio} i={a} C={C} />
+          <div className="anchor-body">
+            <div className="anchor-meta-row">
+              <span className="anchor-tag">Anchor track</span>
+              <span className="num">#{a + 1}</span>
+              <span className="muted">{genresOf(C[a])}</span>
+              <SpotifyLink sp={C[a].sp} />
+            </div>
+            <p className={anchorOpen ? '' : 'clamp-2'}>{C[a].caption}</p>
+            {anchorOpen && renderFacts(a)}
+          </div>
+          <button
+            type="button"
+            className="expand-btn"
+            aria-expanded={anchorOpen}
+            onClick={() => setAnchorOpen(v => !v)}
+          >
+            {anchorOpen ? 'Less' : 'Details'}
+          </button>
+        </div>
+      </div>
+
+      {tab === 'rank' ? (
+        <div className="list-block">
+          <div className="list-toolbar">
+            <span className="list-desc">
+              Comparing {rankRows.length} matrix tracks under <strong>{SHORT[instr] || I[1]}</strong> vs. plain embeddings
+            </span>
+            <Seg
+              compact
+              label="Sort rank shift"
+              value={rankSort}
+              onChange={setRankSort}
+              options={[
+                ['after', 'Instructed'],
+                ['before', 'Plain'],
+                ['delta', 'Largest shift'],
+              ]}
+            />
+          </div>
+
+          <ol className="track-list">
+            {rankRows.map((row, idx) => {
+              const isOpen = expanded.has(`r-${row.b}`)
+              const displayRank = rankSort === 'before' ? row.rank0 : rankSort === 'after' ? row.rank1 : idx + 1
+              return (
+                <li key={row.b} className={`track-row ${isOpen ? 'open' : ''}`}>
+                  <div className="row-rank">
+                    <span className="rk num">{pad2(displayRank)}</span>
+                    {row.move === 0 ? (
+                      <span className="mv flat num">—</span>
+                    ) : (
+                      <span className={`mv ${row.move > 0 ? 'up' : 'down'} num`} title={`Was #${row.rank0} in plain`}>
+                        {row.move > 0 ? `▲${row.move}` : `▼${Math.abs(row.move)}`}
+                      </span>
+                    )}
+                  </div>
+
+                  <PlayButton audio={audio} i={row.b} C={C} />
+
+                  <div className="row-content">
+                    <div className="row-meta">
+                      <span className="num">#{row.b + 1}</span>
+                      <span className="muted">{genresOf(C[row.b])}</span>
+                      <SpotifyLink sp={C[row.b].sp} />
+                    </div>
+                    <p className={`row-cap ${isOpen ? '' : 'clamp-2'}`}>{C[row.b].caption}</p>
+                    {isOpen && renderFacts(row.b)}
+                    <button
+                      type="button"
+                      className="row-more"
+                      aria-expanded={isOpen}
+                      onClick={() => toggleExpand(`r-${row.b}`)}
+                    >
+                      {isOpen ? 'Hide details' : 'Caption & diagnostics'}
+                    </button>
+                  </div>
+
+                  <div className="row-metrics">
+                    <div className="metric-nums num">
+                      <span className="muted">{row.s0.toFixed(2)}</span>
+                      <span className="muted" aria-hidden="true">→</span>
+                      <strong>{row.s1.toFixed(3)}</strong>
+                    </div>
+                    <ShiftTrack v0={row.s0} v1={row.s1} lo={scaleLo} hi={scaleHi} />
+                    <span className={`delta ${row.d >= 0 ? 'up' : 'down'}`}>{fmtDelta(row.d)}</span>
+                  </div>
+                </li>
+              )
+            })}
+          </ol>
+        </div>
+      ) : (
+        <div className="list-block">
+          <div className="list-toolbar">
+            <span className="list-desc">
+              Exact top {K} nearest tracks from all {N.toLocaleString()} captions
+            </span>
+            <Seg
+              compact
+              label="Nearest neighbors view"
+              value={topView}
+              onChange={setTopView}
+              options={[
+                ['before', 'Plain'],
+                ['after', 'Instructed'],
+              ]}
+            />
+          </div>
+
+          <ol className="track-list">
+            {topRows.map(row => {
+              const isOpen = expanded.has(`t-${topView}-${row.b}`)
+              const pct = Math.max(2, Math.min(100, ((row.score - row.lohi.lo) / (row.lohi.hi - row.lohi.lo || 1)) * 100))
+              return (
+                <li key={row.b} className={`track-row ${isOpen ? 'open' : ''}`}>
+                  <div className="row-rank">
+                    <span className="rk num">{pad2(row.rank)}</span>
+                    {row.was !== null &&
+                      (row.was === row.rank ? (
+                        <span className="mv flat num">—</span>
+                      ) : (
+                        <span className={`mv ${row.was > row.rank ? 'up' : 'down'} num`} title={`Plain rank #${row.was}`}>
+                          {row.was > row.rank ? '▲' : '▼'}#{row.was}
+                        </span>
+                      ))}
+                  </div>
+
+                  <PlayButton audio={audio} i={row.b} C={C} />
+
+                  <div className="row-content">
+                    <div className="row-meta">
+                      <span className="num">#{row.b + 1}</span>
+                      <span className="muted">{genresOf(C[row.b])}</span>
+                      <SpotifyLink sp={C[row.b].sp} />
+                    </div>
+                    <p className={`row-cap ${isOpen ? '' : 'clamp-2'}`}>{C[row.b].caption}</p>
+                    {isOpen && renderFacts(row.b)}
+                    <button
+                      type="button"
+                      className="row-more"
+                      aria-expanded={isOpen}
+                      onClick={() => toggleExpand(`t-${topView}-${row.b}`)}
+                    >
+                      {isOpen ? 'Hide details' : 'Caption & diagnostics'}
+                    </button>
+                  </div>
+
+                  <div className="row-metrics">
+                    <div className="metric-nums num">
+                      <strong>{row.score.toFixed(3)}</strong>
+                    </div>
+                    <span className="bar">
+                      <i style={{ width: `${pct}%` }} />
+                    </span>
+                    {row.d !== null && <span className={`delta ${row.d >= 0 ? 'up' : 'down'}`}>{fmtDelta(row.d)}</span>}
+                  </div>
+                </li>
+              )
+            })}
+          </ol>
+        </div>
+      )}
     </section>
   )
 }
 
-function About({ M, N }) {
-  const errs = Object.values(M.files).map(f => f.cell_abs_err).filter(x => x != null), err = errs.reduce((a, b) => a + b, 0) / errs.length
+/* ---------- About Slide-Over Drawer ---------- */
+function AboutDrawer({ M, N, close }) {
+  const errs = Object.values(M.files)
+    .map(f => f.cell_abs_err)
+    .filter(x => x != null)
+  const err = errs.reduce((a, b) => a + b, 0) / (errs.length || 1)
+
+  useEffect(() => {
+    const onKey = e => e.key === 'Escape' && close()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [close])
+
   return (
-    <div className="about">
-      <p><b>Data.</b> {N.toLocaleString()} Music4All tracks with ACE-Step captions, at most 30 tracks per first genre. Every teacher embeds each caption together with the instruction and compares captions under the same instruction.</p>
-      <p><b>Teachers.</b> Qwen3-Embedding-8B with the instruction worded as a question; InBedder Llama-2-7B, whose embedding is the hidden state that would produce the answer; the same InBedder told it may answer “none”; and an LLM extraction teacher, where Qwen3.5-9B writes the answer and Qwen3-Embedding-8B embeds it.</p>
-      <p><b>Not applicable.</b> JEV-9B gives a calibrated probability that the caption answers the question. Embedder confidence is a caption's similarity to the null caption “A piece of music.” under the same instruction. AUROC in the N/A panel measures how well that confidence finds the captions JEV or the LLM call unanswerable.</p>
-      <p><b>Precision.</b> Matrix cells and the selected-caption ranking use {M.dim}-dimension compressed embeddings (mean absolute error {err.toFixed(4)} in cosine). The top 10 lists, their scores and the colour ranges are exact; the change and old rank in the top 10 use the compressed no-instruction embeddings.</p>
-      <p><b>Audio.</b> The 30-second Music4All previews the captions describe stream from the project's audio Space; this site stores no audio. Spotify links open the full track.</p>
+    <div className="modal-scrim drawer-scrim" onMouseDown={e => e.target === e.currentTarget && close()}>
+      <aside className="drawer" role="dialog" aria-modal="true" aria-label="Methodology and notes">
+        <div className="drawer-head">
+          <h2>About this probe</h2>
+          <button type="button" className="icon-btn" aria-label="Close methodology panel" onClick={close}>
+            <CloseIcon />
+          </button>
+        </div>
+        <div className="drawer-body">
+          <div className="about-item">
+            <h3>Data</h3>
+            <p>
+              {N.toLocaleString()} Music4All tracks with ACE-Step captions, at most 30 tracks per first genre. Every
+              teacher embeds each caption together with the instruction and compares captions under the same instruction.
+            </p>
+          </div>
+          <div className="about-item">
+            <h3>Teachers</h3>
+            <p>
+              Qwen3-Embedding-8B with the instruction worded as a question; InBedder Llama-2-7B, whose embedding is the
+              hidden state that would produce the answer; the same InBedder told it may answer “none”; and an LLM
+              extraction teacher, where Qwen3.5-9B writes the answer and Qwen3-Embedding-8B embeds it.
+            </p>
+          </div>
+          <div className="about-item">
+            <h3>Not applicable</h3>
+            <p>
+              JEV-9B gives a calibrated probability that the caption answers the question. Embedder confidence is a
+              caption’s similarity to the null caption “A piece of music.” under the same instruction. AUROC in the N/A
+              panel measures how well that confidence finds the captions JEV or the LLM call unanswerable.
+            </p>
+          </div>
+          <div className="about-item">
+            <h3>Precision</h3>
+            <p>
+              Matrix cells and the selected-caption ranking use {M.dim}-dimension compressed embeddings (mean absolute
+              error {err.toFixed(4)} in cosine). The top 10 lists, their scores, and the colour ranges are exact; the
+              change and old rank in the top 10 use the compressed no-instruction embeddings.
+            </p>
+          </div>
+          <div className="about-item">
+            <h3>Audio</h3>
+            <p>
+              The 30-second Music4All previews the captions describe stream from the project’s audio Space; this site
+              stores no audio. Spotify links open the full track.
+            </p>
+          </div>
+          <div className="about-item">
+            <h3>Shortcuts</h3>
+            <dl className="shortcuts">
+              <div>
+                <dt>Step instructions</dt>
+                <dd>
+                  <kbd>[</kbd> <kbd>]</kbd>
+                </dd>
+              </div>
+              <div>
+                <dt>Search instructions</dt>
+                <dd>
+                  <kbd>/</kbd> or <kbd>⌘K</kbd>
+                </dd>
+              </div>
+              <div>
+                <dt>Navigate matrix</dt>
+                <dd>
+                  <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd>
+                </dd>
+              </div>
+              <div>
+                <dt>Play / pause audio</dt>
+                <dd>
+                  <kbd>Space</kbd>
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </aside>
     </div>
   )
 }
 
-const fmtT = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
-function NowPlaying({ audio, C }) {
-  const i = audio.idx, c = C[i]
+/* ---------- Docked Studio Audio Deck ---------- */
+function NowPlaying({ audio, C, theme }) {
+  const i = audio.idx
+  const c = C[i]
+  const dur = audio.dur || 30
+  const frac = Math.max(0, Math.min(1, audio.t / dur))
+
   return (
-    <div className="np" role="region" aria-label="Now playing">
-      <button className="np-play" aria-label={audio.playing ? 'Pause' : 'Play'} onClick={() => audio.toggle(i, c.id)}>
-        {audio.loading ? <span className="spin" /> : audio.playing ? <PauseIcon /> : <PlayIcon />}
-      </button>
-      <div className="t">
-        <span className="t1"><b>#{i + 1}</b><span>{genresOf(c)}</span></span>
-        <span className="t2">{audio.error ? 'Could not load this clip' : c.caption}</span>
-        <span className="tl">
-          <span className="num">{fmtT(audio.t)}</span>
-          <span className="prog" onClick={e => { const r = e.currentTarget.getBoundingClientRect(); audio.seek((e.clientX - r.left) / r.width) }}>
-            <i style={{ width: `${(100 * audio.t) / (audio.dur || 30)}%` }} />
-          </span>
-          <span className="num">{fmtT(audio.dur || 30)}</span>
-        </span>
+    <div className="deck" role="region" aria-label="Now playing">
+      <div className="deck-inner">
+        <button
+          type="button"
+          className="deck-play"
+          aria-label={audio.playing ? 'Pause audio' : 'Play audio'}
+          onClick={() => audio.toggle(i, c.id)}
+        >
+          {audio.loading ? <span className="spin" aria-hidden="true" /> : audio.playing ? <PauseIcon /> : <PlayIcon />}
+        </button>
+
+        <div className="deck-info">
+          <div className="deck-top">
+            <span className="num deck-id">#{i + 1}</span>
+            <span className="deck-genres">{genresOf(c)}</span>
+            <SpotifyLink sp={c.sp} />
+          </div>
+          <div className="deck-cap">{audio.error ? 'Could not load this audio preview.' : c.caption}</div>
+        </div>
+
+        <div className="deck-scrub">
+          <span className="num deck-time">{fmtT(audio.t)}</span>
+          <input
+            type="range"
+            className="scrub-input"
+            min={0}
+            max={1000}
+            value={Math.round(frac * 1000)}
+            aria-label="Seek audio position"
+            style={{ '--p': `${frac * 100}%` }}
+            onChange={e => audio.seek(Number(e.target.value) / 1000)}
+          />
+          <span className="num deck-time">{fmtT(dur)}</span>
+        </div>
+
+        {LIVE_WAVE && <Wave audio={audio} theme={theme} />}
+
+        <button type="button" className="icon-btn" aria-label="Stop audio" onClick={audio.stop}>
+          <CloseIcon />
+        </button>
       </div>
-      {LIVE_WAVE && <Wave audio={audio} />}
-      <button className="x" aria-label="Stop" onClick={audio.stop}>✕</button>
     </div>
   )
 }
