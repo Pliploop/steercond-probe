@@ -110,6 +110,141 @@ export function cell(f, dim, a, b) {
   return s
 }
 
+// Deterministic off-diagonal pair sampling for fast empirical distributions (cached on each loaded file)
+const SAMPLE_PAIRS = 4096
+
+export function getDist(f, N, dim) {
+  if (!f) return null
+  if (f._dist) return f._dist
+  const vals = new Float32Array(SAMPLE_PAIRS)
+  let x = 0x12345678
+  let sum = 0
+  for (let i = 0; i < SAMPLE_PAIRS; i++) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+    const a = x % N
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+    let b = x % (N - 1)
+    if (b >= a) b += 1
+    const v = cell(f, dim, a, b)
+    vals[i] = v
+    sum += v
+  }
+  vals.sort()
+  const mean = sum / SAMPLE_PAIRS
+  let sq = 0
+  for (let i = 0; i < SAMPLE_PAIRS; i++) {
+    const d = vals[i] - mean
+    sq += d * d
+  }
+  const std = Math.sqrt(sq / SAMPLE_PAIRS) || 1e-4
+  const q = p => vals[Math.min(SAMPLE_PAIRS - 1, Math.max(0, Math.floor(p * SAMPLE_PAIRS)))]
+  const q01 = q(0.01)
+  const q25 = q(0.25)
+  const q50 = q(0.5)
+  const q75 = q(0.75)
+  const q99 = q(0.99)
+  const iqr = Math.max(1e-4, q75 - q25)
+  f._dist = {
+    sorted: vals,
+    n: SAMPLE_PAIRS,
+    mean,
+    std,
+    iqr,
+    min: vals[0],
+    max: vals[SAMPLE_PAIRS - 1],
+    q01,
+    q25,
+    q50,
+    q75,
+    q99,
+  }
+  return f._dist
+}
+
+// Empirical percentile rank in [0, 100] via binary search on sorted sample
+export function pctOf(dist, v) {
+  if (!dist) return 50
+  const a = dist.sorted
+  let lo = 0
+  let hi = a.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (a[mid] < v) lo = mid + 1
+    else hi = mid
+  }
+  return (lo / a.length) * 100
+}
+
+export function zOf(dist, v) {
+  if (!dist) return 0
+  return (v - dist.mean) / dist.std
+}
+
+// Fast binned Gaussian KDE for Plain (d0) & Instructed (d1) on a shared cosine axis
+export function buildKdePair(d0, d1, bins = 128) {
+  if (!d0 || !d1) return null
+  const rawLo = Math.min(d0.q01, d1.q01)
+  const rawHi = Math.max(d0.q99, d1.q99)
+  const span = Math.max(0.02, rawHi - rawLo)
+  const pad = span * 0.08
+  const xMin = Math.max(-1, rawLo - pad)
+  const xMax = Math.min(1, rawHi + pad)
+  const xSpan = Math.max(0.02, xMax - xMin)
+  const dx = xSpan / (bins - 1)
+
+  function density(dist) {
+    const hist = new Float32Array(bins)
+    const invDx = 1 / dx
+    const arr = dist.sorted
+    for (let i = 0; i < arr.length; i++) {
+      const idx = Math.round((arr[i] - xMin) * invDx)
+      if (idx >= 0 && idx < bins) hist[idx] += 1
+    }
+    // Robust Silverman bandwidth (preserves bimodal peaks on yes/no instructions)
+    const sigma = Math.min(dist.std, dist.iqr / 1.34)
+    const h = Math.max(dx * 1.35, 0.9 * sigma * Math.pow(dist.n, -0.2))
+    const rad = Math.min(bins - 1, Math.ceil((3.5 * h) / dx))
+    const ker = new Float32Array(rad + 1)
+    const inv2h2 = 1 / (2 * h * h)
+    for (let k = 0; k <= rad; k++) {
+      const u = k * dx
+      ker[k] = Math.exp(-u * u * inv2h2)
+    }
+    const out = new Float32Array(bins)
+    const norm = 1 / (dist.n * h * Math.sqrt(2 * Math.PI))
+    for (let i = 0; i < bins; i++) {
+      let acc = hist[i] * ker[0]
+      for (let k = 1; k <= rad; k++) {
+        const w = ker[k]
+        if (i - k >= 0) acc += hist[i - k] * w
+        if (i + k < bins) acc += hist[i + k] * w
+      }
+      out[i] = acc * norm
+    }
+    return out
+  }
+
+  const y0 = density(d0)
+  const y1 = density(d1)
+  let maxY = 1e-6
+  for (let i = 0; i < bins; i++) {
+    if (y0[i] > maxY) maxY = y0[i]
+    if (y1[i] > maxY) maxY = y1[i]
+  }
+  return { xMin, xMax, xSpan, bins, y0, y1, maxY }
+}
+
+// Linear interpolation of normalized KDE height [0, 1] at cosine value x
+export function kdeAt(kde, ys, x) {
+  if (!kde) return 0
+  const f = ((x - kde.xMin) / kde.xSpan) * (kde.bins - 1)
+  if (f <= 0) return ys[0] / kde.maxY
+  if (f >= kde.bins - 1) return ys[kde.bins - 1] / kde.maxY
+  const i = Math.floor(f)
+  const t = f - i
+  return (ys[i] * (1 - t) + ys[i + 1] * t) / kde.maxY
+}
+
 export function search(C, q) {
   const toks = q.toLowerCase().split(/\s+/).filter(Boolean)
   const hits = []
@@ -169,18 +304,20 @@ export function readUrlState() {
     model: sp.get('m') || null,
     instr: sp.get('i') || null,
     view: ['before', 'after', 'delta'].includes(sp.get('v')) ? sp.get('v') : null,
+    scale: ['raw', 'pct', 'z'].includes(sp.get('sc')) ? sp.get('sc') : null,
     na: ['off', 'jev', 'anchor', 'none', 'llm'].includes(sp.get('na')) ? sp.get('na') : null,
     tab: ['rank', 'top'].includes(sp.get('t')) ? sp.get('t') : null,
     slots: slots && slots.length >= 2 ? slots.slice(0, 14) : null,
   }
 }
 
-export function writeUrlState({ model, instr, view, na, tab, slots }) {
+export function writeUrlState({ model, instr, view, scale, na, tab, slots }) {
   if (typeof window === 'undefined' || !model || !instr) return
   const sp = new URLSearchParams()
   sp.set('m', model)
   sp.set('i', instr)
   if (view && view !== 'after') sp.set('v', view)
+  if (scale && scale !== 'raw') sp.set('sc', scale)
   if (na && na !== 'off') sp.set('na', na)
   if (tab && tab !== 'rank') sp.set('t', tab)
   if (slots && slots.length) sp.set('s', slots.join(','))

@@ -650,7 +650,14 @@ kbd {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px 20px;
+  gap: 10px 16px;
+}
+
+.pane-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 /* Segmented control */
@@ -1086,8 +1093,127 @@ kbd {
   color: var(--ink);
   line-height: 1.1;
 }
-.insp-score-row .delta {
+.score-sub {
+  font-size: 11px;
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+.delta-stack {
   margin-left: auto;
+  display: grid;
+  justify-items: end;
+  gap: 3px;
+}
+.delta-sub {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* Dual-KDE Distribution Plot */
+.kde-wrap {
+  display: grid;
+  gap: 6px;
+  padding: 2px 0;
+}
+.kde-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.kde-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.kde-key .num {
+  color: var(--ink-2);
+}
+.kde-key i {
+  width: 14px;
+  height: 0;
+  display: inline-block;
+}
+.kde-key.plain i {
+  border-top: 1.5px dashed var(--ink-3);
+}
+.kde-key.instr i {
+  border-top: 2px solid var(--accent);
+}
+
+.kde-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+.kde-axis {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+.kde-area-plain {
+  fill: var(--ink);
+  fill-opacity: 0.065;
+}
+.kde-line-plain {
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 1.25;
+  stroke-dasharray: 3 2.5;
+}
+.kde-area-instr {
+  fill: var(--accent);
+  fill-opacity: 0.13;
+}
+.kde-line-instr {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.65;
+}
+.kde-mean-plain {
+  stroke: var(--ink-3);
+  stroke-width: 1.25;
+}
+.kde-mean-instr {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+.kde-shift {
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+.kde-shift.up {
+  stroke: var(--gain);
+}
+.kde-shift.down {
+  stroke: var(--loss);
+}
+.kde-drop-plain {
+  stroke: var(--ink-2);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+.kde-drop-instr {
+  stroke: var(--accent);
+  stroke-width: 1.25;
+}
+.kde-dot-plain {
+  fill: var(--ground);
+  stroke: var(--ink);
+  stroke-width: 1.6;
+}
+.kde-dot-instr {
+  fill: var(--accent);
+  stroke: var(--ground);
+  stroke-width: 1.6;
+}
+.kde-tick {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  fill: var(--ink-3);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Dual-point shift track */

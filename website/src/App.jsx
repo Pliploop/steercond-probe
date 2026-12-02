@@ -6,18 +6,23 @@ import {
   NOT_MENTIONED,
   PALETTE,
   SHORT,
+  buildKdePair,
   cell,
   cellInk,
   deq,
+  getDist,
   getFile,
   getJev,
   getJson,
+  kdeAt,
   kindOf,
   mix,
+  pctOf,
   readUrlState,
   search,
   trimLoop,
   writeUrlState,
+  zOf,
 } from './lib.js'
 
 const START_INSTR = 'instrumentation'
@@ -219,6 +224,8 @@ const pad2 = n => String(n).padStart(2, '0')
 const genresOf = c => c.genres.slice(0, 3).join(', ')
 const fmtT = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
 const fmtDelta = d => `${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(3)}`
+const fmtSigned = (v, digits = 1, unit = '') => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(digits)}${unit}`
+const fmtPct = p => `p${Math.round(p)}`
 
 function PlayButton({ audio, i, C, size = 'sm' }) {
   const on = audio.idx === i && (audio.playing || audio.loading)
@@ -284,6 +291,7 @@ export default function App() {
   const [model, setModel] = useState(null)
   const [instr, setInstr] = useState(START_INSTR)
   const [view, setView] = useState('after')
+  const [scale, setScale] = useState('raw') // 'raw' | 'pct' | 'z'
   const [topView, setTopView] = useState('after')
   const [rankSort, setRankSort] = useState('after') // 'after' | 'before' | 'delta'
   const [na, setNa] = useState('off')
@@ -344,6 +352,7 @@ export default function App() {
         setModel(initialModel)
         setInstr(initialInstr)
         if (url.view) setView(url.view)
+        if (url.scale) setScale(url.scale)
         if (url.na) setNa(url.na)
         if (url.tab) setTab(url.tab)
         setSlots(initialSlots)
@@ -354,8 +363,8 @@ export default function App() {
   // Sync URL query params as user explores
   useEffect(() => {
     if (!D || !model || !slots.length) return
-    writeUrlState({ model, instr, view, na, tab, slots })
-  }, [D, model, instr, view, na, tab, slots])
+    writeUrlState({ model, instr, view, scale, na, tab, slots })
+  }, [D, model, instr, view, scale, na, tab, slots])
 
   // Keep anchorSlot in range and follow pinned matrix row
   useEffect(() => {
@@ -427,6 +436,14 @@ export default function App() {
   }, [M, instrList, paletteOpen, aboutOpen, pickerSlot, pin, audio.idx])
 
   const ready = Boolean(D && F && F.key === `${model}/${instr}`)
+
+  // Empirical pairwise distributions & shared KDE curves (computed in <2ms & cached on F.f0 / F.f1)
+  const dists = useMemo(() => {
+    if (!ready) return null
+    const d0 = getDist(F.f0, N, DIM)
+    const d1 = getDist(F.f1, N, DIM)
+    return { d0, d1, kde: buildKdePair(d0, d1) }
+  }, [ready, F, N, DIM])
 
   /* N/A computation */
   const jevRow = useMemo(() => (D?.JEV && M?.jev_order ? M.jev_order.indexOf(instr) : -1), [D, M, instr])
@@ -623,17 +640,32 @@ export default function App() {
         <section className="workspace-split" aria-label="Similarity matrix and pair inspector">
           <div className="matrix-pane">
             <div className="pane-bar">
-              <Seg
-                label="Matrix view"
-                value={view}
-                onChange={setView}
-                options={[
-                  ['before', 'Plain'],
-                  ['after', 'Instructed'],
-                  ['delta', 'Change'],
-                ]}
-              />
-              {ready && <Legend view={view} fi={info(view === 'before' ? 'none' : instr)} theme={theme} />}
+              <div className="pane-controls">
+                <Seg
+                  label="Matrix view"
+                  value={view}
+                  onChange={setView}
+                  options={[
+                    ['before', 'Plain'],
+                    ['after', 'Instructed'],
+                    ['delta', 'Change'],
+                  ]}
+                />
+                <Seg
+                  compact
+                  label="Similarity scale"
+                  value={scale}
+                  onChange={setScale}
+                  options={[
+                    ['raw', 'Cosine'],
+                    ['pct', 'Pct'],
+                    ['z', 'Z'],
+                  ]}
+                />
+              </div>
+              {ready && (
+                <Legend view={view} scale={scale} fi={info(view === 'before' ? 'none' : instr)} theme={theme} />
+              )}
             </div>
 
             <div className="matrix-scroller">
@@ -653,6 +685,8 @@ export default function App() {
                   <Grid
                     slots={slots}
                     view={view}
+                    scale={scale}
+                    dists={dists}
                     F={F}
                     sim={sim}
                     isNA={isNA}
@@ -708,6 +742,8 @@ export default function App() {
             pinned={!!pin}
             unpin={() => setPin(null)}
             F={F}
+            dists={dists}
+            scale={scale}
             sim={sim}
             info={info}
             instr={instr}
@@ -726,6 +762,8 @@ export default function App() {
             K={K}
             N={N}
             F={F}
+            dists={dists}
+            scale={scale}
             slots={slots}
             anchorSlot={anchorSlot}
             setAnchorSlot={setAnchorSlot}
@@ -1094,23 +1132,43 @@ function InstrPalette({ M, instr, setInstr, close }) {
 }
 
 /* ---------- Legend ---------- */
-function Legend({ view, fi, theme }) {
+function Legend({ view, scale, fi, theme }) {
   if (!fi) return null
   const pal = PALETTE[theme] || PALETTE.light
   const delta = view === 'delta'
-  const m = delta ? Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) : 0
   const bg = delta
     ? `linear-gradient(90deg, rgb(${pal.loss}), rgb(${pal.zero}), rgb(${pal.gain}))`
     : `linear-gradient(90deg, rgb(${pal.zero}), rgb(${pal.high}))`
 
+  let loLbl
+  let hiLbl
+  let title
+  if (scale === 'pct') {
+    loLbl = delta ? '−65' : '0%'
+    hiLbl = delta ? '+65' : '100%'
+    title = delta
+      ? 'Shift in empirical percentile rank (Instructed − Plain)'
+      : 'Empirical percentile across pairwise similarities for this lens'
+  } else if (scale === 'z') {
+    loLbl = delta ? '−3σ' : '−2.5σ'
+    hiLbl = delta ? '+3σ' : '+2.5σ'
+    title = delta
+      ? 'Shift in standard deviations (z₁ − z₀)'
+      : 'Standard deviations from the distribution mean'
+  } else {
+    const m = delta ? Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) : 0
+    loLbl = delta ? `−${m.toFixed(2)}` : fi.lo.toFixed(2)
+    hiLbl = delta ? `+${m.toFixed(2)}` : fi.hi.toFixed(2)
+    title = delta
+      ? 'Raw change in cosine similarity from adding the instruction'
+      : 'Raw cosine range across the dataset'
+  }
+
   return (
-    <div
-      className="legend"
-      title={delta ? 'Change in cosine similarity from adding the instruction' : 'Cosine range across the dataset'}
-    >
-      <span className="num">{delta ? `−${m.toFixed(2)}` : fi.lo.toFixed(2)}</span>
+    <div className="legend" title={title}>
+      <span className="num">{loLbl}</span>
       <i style={{ background: bg }} aria-hidden="true" />
-      <span className="num">{delta ? `+${m.toFixed(2)}` : fi.hi.toFixed(2)}</span>
+      <span className="num">{hiLbl}</span>
     </div>
   )
 }
@@ -1306,29 +1364,76 @@ function TrackPickerModal({ C, slotNum, currentIdx, audio, onChoose, close }) {
 }
 
 /* ---------- Similarity Matrix Grid ---------- */
-function Grid({ slots, view, F, sim, isNA, info, instr, pin, setPin, setHover, act, theme }) {
+function Grid({ slots, view, scale, dists, F, sim, isNA, info, instr, pin, setPin, setHover, act, theme }) {
   const gridRef = useRef(null)
   const n = slots.length
   const delta = view === 'delta'
   const fi = info(view === 'before' ? 'none' : instr)
   const pal = PALETTE[theme] || PALETTE.light
+  const d0 = dists?.d0
+  const d1 = dists?.d1
 
-  const value = (a, b) =>
-    view === 'before'
-      ? sim(F.f0, a, b)
-      : view === 'after'
-        ? sim(F.f1, a, b)
-        : sim(F.f1, a, b) - sim(F.f0, a, b)
-
-  const colorOf = v => {
-    if (delta) {
-      const m = Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) || 1
-      const t = Math.max(-1, Math.min(1, v / m))
-      return t >= 0 ? mix(pal.zero, pal.gain, t) : mix(pal.zero, pal.loss, -t)
+  const cellMetrics = (a, b) => {
+    const raw0 = sim(F.f0, a, b)
+    const raw1 = sim(F.f1, a, b)
+    if (scale === 'pct' && d0 && d1) {
+      const p0 = pctOf(d0, raw0)
+      const p1 = pctOf(d1, raw1)
+      if (delta) {
+        const dp = p1 - p0
+        const t = Math.max(-1, Math.min(1, dp / 65))
+        return {
+          col: t >= 0 ? mix(pal.zero, pal.gain, t) : mix(pal.zero, pal.loss, -t),
+          txt: `${dp >= 0 ? '+' : '−'}${Math.round(Math.abs(dp))}`,
+          desc: `percentile shift ${dp >= 0 ? '+' : '−'}${Math.round(Math.abs(dp))}, cosine ${raw0.toFixed(2)} to ${raw1.toFixed(2)}`,
+        }
+      }
+      const p = view === 'before' ? p0 : p1
+      const t = Math.max(0, Math.min(1, p / 100))
+      return {
+        col: mix(pal.zero, pal.high, t),
+        txt: `${Math.round(p)}%`,
+        desc: `${Math.round(p)}th percentile, cosine ${(view === 'before' ? raw0 : raw1).toFixed(3)}`,
+      }
     }
+    if (scale === 'z' && d0 && d1) {
+      const z0 = zOf(d0, raw0)
+      const z1 = zOf(d1, raw1)
+      if (delta) {
+        const dz = z1 - z0
+        const t = Math.max(-1, Math.min(1, dz / 3))
+        return {
+          col: t >= 0 ? mix(pal.zero, pal.gain, t) : mix(pal.zero, pal.loss, -t),
+          txt: fmtSigned(dz, 1),
+          desc: `z-score shift ${fmtSigned(dz, 2, ' sigma')}, cosine ${raw0.toFixed(2)} to ${raw1.toFixed(2)}`,
+        }
+      }
+      const z = view === 'before' ? z0 : z1
+      const t = Math.max(0, Math.min(1, (z + 2.5) / 5))
+      return {
+        col: mix(pal.zero, pal.high, t),
+        txt: fmtSigned(z, 1),
+        desc: `${fmtSigned(z, 2, ' sigma')}, cosine ${(view === 'before' ? raw0 : raw1).toFixed(3)}`,
+      }
+    }
+    if (delta) {
+      const dv = raw1 - raw0
+      const m = Math.max(Math.abs(fi.dlo), Math.abs(fi.dhi)) || 1
+      const t = Math.max(-1, Math.min(1, dv / m))
+      return {
+        col: t >= 0 ? mix(pal.zero, pal.gain, t) : mix(pal.zero, pal.loss, -t),
+        txt: (dv >= 0 ? '+' : '−') + Math.abs(dv).toFixed(2).slice(1),
+        desc: `cosine change ${fmtDelta(dv)}`,
+      }
+    }
+    const v = view === 'before' ? raw0 : raw1
     const span = fi.hi - fi.lo || 1
     const t = Math.max(0, Math.min(1, (v - fi.lo) / span))
-    return mix(pal.zero, pal.high, t)
+    return {
+      col: mix(pal.zero, pal.high, t),
+      txt: v.toFixed(2),
+      desc: `cosine ${v.toFixed(3)}`,
+    }
   }
 
   function moveFocus(r, c, dr, dc) {
@@ -1413,9 +1518,7 @@ function Grid({ slots, view, F, sim, isNA, info, instr, pin, setPin, setHover, a
         continue
       }
 
-      const v = value(slots[r], slots[c])
-      const col = colorOf(v)
-      const txt = delta ? (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2).slice(1) : v.toFixed(2)
+      const { col, txt, desc } = cellMetrics(slots[r], slots[c])
       cells.push(
         <button
           key={key}
@@ -1423,7 +1526,7 @@ function Grid({ slots, view, F, sim, isNA, info, instr, pin, setPin, setHover, a
           data-r={r}
           data-c={c}
           aria-pressed={pinned}
-          aria-label={`Tracks ${r + 1} and ${c + 1}, ${delta ? 'change' : 'similarity'} ${v.toFixed(3)}`}
+          aria-label={`Tracks ${r + 1} and ${c + 1}, ${desc}`}
           className={`c num ${pinned ? 'pin' : ''} ${inCross ? 'cross' : ''}`}
           style={{ backgroundColor: `rgb(${col})`, color: cellInk(col, theme) }}
           onMouseEnter={() => setHover({ r, c })}
@@ -1467,6 +1570,126 @@ function ShiftTrack({ v0, v1, lo, hi }) {
   )
 }
 
+/* ---------- Dual-KDE Density Plot (Plain vs. Instructed Pairwise Cosine Distribution) ---------- */
+function KdePlot({ dists, v0 = null, v1 = null, up = true }) {
+  const paths = useMemo(() => {
+    if (!dists?.kde) return null
+    const { bins, y0, y1, maxY } = dists.kde
+    const W = 320
+    const padL = 6
+    const padR = 6
+    const padT = 10
+    const baseY = 92
+    const plotW = W - padL - padR
+    const plotH = baseY - padT
+    const toX = i => padL + (i / (bins - 1)) * plotW
+    const toY = v => baseY - (v / maxY) * plotH
+
+    const build = ys => {
+      let line = ''
+      for (let i = 0; i < bins; i++) {
+        line += `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(ys[i]).toFixed(1)}`
+      }
+      const area = `${line}L${toX(bins - 1).toFixed(1)},${baseY}L${toX(0).toFixed(1)},${baseY}Z`
+      return { line, area }
+    }
+    return {
+      W,
+      padL,
+      padR,
+      padT,
+      baseY,
+      plotW,
+      plotH,
+      plain: build(y0),
+      instr: build(y1),
+    }
+  }, [dists])
+
+  if (!paths || !dists?.kde) return null
+  const { kde, d0, d1 } = dists
+  const { W, padL, baseY, plotW, plotH } = paths
+  const mapX = x => {
+    const f = Math.max(0, Math.min(1, (x - kde.xMin) / kde.xSpan))
+    return padL + f * plotW
+  }
+  const hasPair = v0 !== null && v1 !== null
+  const x0 = hasPair ? mapX(v0) : null
+  const x1 = hasPair ? mapX(v1) : null
+  const y0Pt = hasPair ? baseY - kdeAt(kde, kde.y0, v0) * plotH : null
+  const y1Pt = hasPair ? baseY - kdeAt(kde, kde.y1, v1) * plotH : null
+  const midVal = (kde.xMin + kde.xMax) / 2
+
+  return (
+    <div className="kde-wrap">
+      <div className="kde-legend">
+        <span className="kde-key plain">
+          <i aria-hidden="true" />
+          Plain <span className="num">μ {d0.mean.toFixed(2)}</span>
+        </span>
+        <span className="kde-key instr">
+          <i aria-hidden="true" />
+          Instructed <span className="num">μ {d1.mean.toFixed(2)}</span>
+        </span>
+      </div>
+
+      <svg
+        className="kde-svg"
+        viewBox={`0 0 ${W} 112`}
+        role="img"
+        aria-label="Pairwise cosine similarity distributions for plain versus instructed embeddings"
+      >
+        {/* Baseline */}
+        <line x1={padL} y1={baseY} x2={padL + plotW} y2={baseY} className="kde-axis" />
+
+        {/* Unconditional (Plain) KDE */}
+        <path d={paths.plain.area} className="kde-area-plain" />
+        <path d={paths.plain.line} className="kde-line-plain" />
+
+        {/* Conditioned (Instructed) KDE */}
+        <path d={paths.instr.area} className="kde-area-instr" />
+        <path d={paths.instr.line} className="kde-line-instr" />
+
+        {/* Mean reference ticks when idle */}
+        {!hasPair && (
+          <>
+            <line x1={mapX(d0.mean)} y1={baseY - 4} x2={mapX(d0.mean)} y2={baseY + 4} className="kde-mean-plain" />
+            <line x1={mapX(d1.mean)} y1={baseY - 5} x2={mapX(d1.mean)} y2={baseY + 4} className="kde-mean-instr" />
+          </>
+        )}
+
+        {/* Active hovered / pinned pair projection onto both curves */}
+        {hasPair && (
+          <>
+            <line
+              x1={x0}
+              y1={baseY}
+              x2={x1}
+              y2={baseY}
+              className={`kde-shift ${up ? 'up' : 'down'}`}
+            />
+            <line x1={x0} y1={baseY} x2={x0} y2={y0Pt} className="kde-drop-plain" />
+            <line x1={x1} y1={baseY} x2={x1} y2={y1Pt} className="kde-drop-instr" />
+            <circle cx={x0} cy={y0Pt} r={3.6} className="kde-dot-plain" />
+            <circle cx={x1} cy={y1Pt} r={4.2} className="kde-dot-instr" />
+          </>
+        )}
+
+        {/* Axis labels */}
+        <text x={padL} y={108} className="kde-tick" textAnchor="start">
+          {kde.xMin.toFixed(2)}
+        </text>
+        <text x={W / 2} y={108} className="kde-tick" textAnchor="middle">
+          {midVal.toFixed(2)}
+        </text>
+        <text x={W - padL} y={108} className="kde-tick" textAnchor="end">
+          {kde.xMax.toFixed(2)}
+        </text>
+      </svg>
+    </div>
+  )
+}
+
 /* ---------- Docked Pair Inspector ---------- */
 function PairInspector({
   ready,
@@ -1476,6 +1699,8 @@ function PairInspector({
   pinned,
   unpin,
   F,
+  dists,
+  scale,
   sim,
   info,
   instr,
@@ -1486,7 +1711,6 @@ function PairInspector({
   renderFacts,
   audio,
 }) {
-  const fi0 = info('none')
   const fi1 = info(instr)
 
   if (!ready || !act || slots[act.r] === undefined || slots[act.c] === undefined) {
@@ -1494,33 +1718,34 @@ function PairInspector({
       <aside className="inspector inspector-idle" aria-label="Pair inspector">
         <div className="insp-head">
           <span className="insp-kicker">Pair inspector</span>
-          <span className="insp-status">Idle</span>
+          <span className="insp-status">Distribution</span>
         </div>
 
+        {dists && <KdePlot dists={dists} />}
+
         <p className="insp-prompt">
-          Hover any matrix cell to inspect a pair of tracks side by side, or click a cell to pin it for audio comparison.
+          Hover any matrix cell to project that pair onto both distributions, or click a cell to pin it for audio
+          comparison.
         </p>
 
-        {fi1 && (
+        {fi1 && dists && (
           <dl className="insp-summary">
             <div>
               <dt>Teacher</dt>
               <dd>{MODELS[model]?.[0] || model}</dd>
             </div>
             <div>
-              <dt>Instructed range</dt>
+              <dt>Plain μ ± σ</dt>
               <dd className="num">
-                {fi1.lo.toFixed(2)} – {fi1.hi.toFixed(2)}
+                {dists.d0.mean.toFixed(3)} ± {dists.d0.std.toFixed(3)}
               </dd>
             </div>
-            {fi1.dlo != null && fi1.dhi != null && (
-              <div>
-                <dt>Cosine shift range</dt>
-                <dd className="num">
-                  {fi1.dlo < 0 ? `−${Math.abs(fi1.dlo).toFixed(2)}` : fi1.dlo.toFixed(2)} to +{fi1.dhi.toFixed(2)}
-                </dd>
-              </div>
-            )}
+            <div>
+              <dt>Instructed μ ± σ</dt>
+              <dd className="num">
+                {dists.d1.mean.toFixed(3)} ± {dists.d1.std.toFixed(3)}
+              </dd>
+            </div>
             <div>
               <dt>N/A mask</dt>
               <dd className="num">
@@ -1538,8 +1763,25 @@ function PairInspector({
   const v0 = sim(F.f0, a, b)
   const v1 = sim(F.f1, a, b)
   const d = v1 - v0
-  const lo = Math.min(fi0.lo, fi1.lo)
-  const hi = Math.max(fi0.hi, fi1.hi)
+  const p0 = dists ? pctOf(dists.d0, v0) : 50
+  const p1 = dists ? pctOf(dists.d1, v1) : 50
+  const dp = p1 - p0
+  const z0 = dists ? zOf(dists.d0, v0) : 0
+  const z1 = dists ? zOf(dists.d1, v1) : 0
+  const dz = z1 - z0
+
+  // Primary & secondary delta pills adapt cleanly to the selected scale
+  const primaryUp = scale === 'pct' ? dp >= 0 : scale === 'z' ? dz >= 0 : d >= 0
+  const primaryDelta =
+    scale === 'pct'
+      ? `${dp >= 0 ? '+' : '−'}${Math.round(Math.abs(dp))} pct`
+      : scale === 'z'
+        ? fmtSigned(dz, 2, 'σ')
+        : fmtDelta(d)
+  const secondaryDelta =
+    scale === 'raw'
+      ? `${dp >= 0 ? '+' : '−'}${Math.round(Math.abs(dp))} pct`
+      : fmtDelta(d)
 
   return (
     <aside className={`inspector ${pinned ? 'pinned' : ''}`} aria-label="Pair inspector">
@@ -1561,20 +1803,25 @@ function PairInspector({
           <div className="score-pair">
             <span className="score-lbl">Plain</span>
             <span className="num score-plain">{v0.toFixed(3)}</span>
+            <span className="num score-sub">
+              {fmtPct(p0)} · {fmtSigned(z0, 1, 'σ')}
+            </span>
           </div>
           <span className="score-arrow" aria-hidden="true">→</span>
           <div className="score-pair">
             <span className="score-lbl">Instructed</span>
             <strong className="num score-instr">{v1.toFixed(3)}</strong>
+            <span className="num score-sub">
+              {fmtPct(p1)} · {fmtSigned(z1, 1, 'σ')}
+            </span>
           </div>
-          <span className={`delta ${d >= 0 ? 'up' : 'down'}`}>{fmtDelta(d)}</span>
+          <div className="delta-stack">
+            <span className={`delta ${primaryUp ? 'up' : 'down'}`}>{primaryDelta}</span>
+            <span className="num delta-sub">{secondaryDelta}</span>
+          </div>
         </div>
-        <ShiftTrack v0={v0} v1={v1} lo={lo} hi={hi} />
-        <div className="shift-bounds num">
-          <span>{lo.toFixed(2)}</span>
-          <span>dataset cosine scale</span>
-          <span>{hi.toFixed(2)}</span>
-        </div>
+
+        <KdePlot dists={dists} v0={v0} v1={v1} up={dp >= 0} />
       </div>
 
       <div className="insp-tracks">
@@ -1606,6 +1853,8 @@ function Analysis({
   K,
   N,
   F,
+  dists,
+  scale,
   slots,
   anchorSlot,
   setAnchorSlot,
@@ -1629,8 +1878,10 @@ function Analysis({
   const a = slots[r]
   const i0 = info('none')
   const i1 = info(instr)
-  const scaleLo = Math.min(i0.lo, i1.lo)
-  const scaleHi = Math.max(i0.hi, i1.hi)
+  const d0 = dists?.d0
+  const d1 = dists?.d1
+  const scaleLo = scale === 'pct' ? 0 : scale === 'z' ? -2.5 : Math.min(i0.lo, i1.lo)
+  const scaleHi = scale === 'pct' ? 100 : scale === 'z' ? 2.5 : Math.max(i0.hi, i1.hi)
 
   const toggleExpand = id => {
     setExpanded(prev => {
@@ -1651,10 +1902,23 @@ function Analysis({
     const rows = pool.map(b => {
       const s0 = sim(F.f0, a, b)
       const s1 = sim(F.f1, a, b)
+      const p0 = d0 ? pctOf(d0, s0) : 50
+      const p1 = d1 ? pctOf(d1, s1) : 50
+      const z0 = d0 ? zOf(d0, s0) : 0
+      const z1 = d1 ? zOf(d1, s1) : 0
+      const m0 = scale === 'pct' ? p0 : scale === 'z' ? z0 : s0
+      const m1 = scale === 'pct' ? p1 : scale === 'z' ? z1 : s1
       return {
         b,
         s0,
         s1,
+        p0,
+        p1,
+        z0,
+        z1,
+        m0,
+        m1,
+        dm: m1 - m0,
         d: s1 - s0,
         rank0: r0.get(b),
         rank1: r1.get(b),
@@ -1662,10 +1926,10 @@ function Analysis({
       }
     })
     if (rankSort === 'before') rows.sort((x, y) => y.s0 - x.s0)
-    else if (rankSort === 'delta') rows.sort((x, y) => Math.abs(y.d) - Math.abs(x.d))
+    else if (rankSort === 'delta') rows.sort((x, y) => Math.abs(y.dm) - Math.abs(x.dm))
     else rows.sort((x, y) => y.s1 - x.s1)
     return rows
-  }, [slots, a, F, rankSort])
+  }, [slots, a, F, rankSort, scale, d0, d1])
 
   // Exact Top-10 nearest neighbors across all 2,000 tracks
   const topRows = useMemo(() => {
@@ -1805,12 +2069,30 @@ function Analysis({
 
                   <div className="row-metrics">
                     <div className="metric-nums num">
-                      <span className="muted">{row.s0.toFixed(2)}</span>
+                      <span className="muted">
+                        {scale === 'pct'
+                          ? fmtPct(row.p0)
+                          : scale === 'z'
+                            ? fmtSigned(row.z0, 1, 'σ')
+                            : row.s0.toFixed(2)}
+                      </span>
                       <span className="muted" aria-hidden="true">→</span>
-                      <strong>{row.s1.toFixed(3)}</strong>
+                      <strong>
+                        {scale === 'pct'
+                          ? fmtPct(row.p1)
+                          : scale === 'z'
+                            ? fmtSigned(row.z1, 1, 'σ')
+                            : row.s1.toFixed(3)}
+                      </strong>
                     </div>
-                    <ShiftTrack v0={row.s0} v1={row.s1} lo={scaleLo} hi={scaleHi} />
-                    <span className={`delta ${row.d >= 0 ? 'up' : 'down'}`}>{fmtDelta(row.d)}</span>
+                    <ShiftTrack v0={row.m0} v1={row.m1} lo={scaleLo} hi={scaleHi} />
+                    <span className={`delta ${row.dm >= 0 ? 'up' : 'down'}`}>
+                      {scale === 'pct'
+                        ? `${row.dm >= 0 ? '+' : '−'}${Math.round(Math.abs(row.dm))} pct`
+                        : scale === 'z'
+                          ? fmtSigned(row.dm, 2, 'σ')
+                          : fmtDelta(row.d)}
+                    </span>
                   </div>
                 </li>
               )
@@ -1875,12 +2157,39 @@ function Analysis({
 
                   <div className="row-metrics">
                     <div className="metric-nums num">
-                      <strong>{row.score.toFixed(3)}</strong>
+                      <strong>
+                        {scale === 'pct' && d0 && d1
+                          ? fmtPct(pctOf(topView === 'before' ? d0 : d1, row.score))
+                          : scale === 'z' && d0 && d1
+                            ? fmtSigned(zOf(topView === 'before' ? d0 : d1, row.score), 2, 'σ')
+                            : row.score.toFixed(3)}
+                      </strong>
                     </div>
                     <span className="bar">
                       <i style={{ width: `${pct}%` }} />
                     </span>
-                    {row.d !== null && <span className={`delta ${row.d >= 0 ? 'up' : 'down'}`}>{fmtDelta(row.d)}</span>}
+                    {row.d !== null && (
+                      <span
+                        className={`delta ${
+                          (scale === 'pct' && d0 && d1
+                            ? pctOf(d1, row.score) - pctOf(d0, row.s0)
+                            : scale === 'z' && d0 && d1
+                              ? zOf(d1, row.score) - zOf(d0, row.s0)
+                              : row.d) >= 0
+                            ? 'up'
+                            : 'down'
+                        }`}
+                      >
+                        {scale === 'pct' && d0 && d1
+                          ? (() => {
+                              const dp = pctOf(d1, row.score) - pctOf(d0, row.s0)
+                              return `${dp >= 0 ? '+' : '−'}${Math.round(Math.abs(dp))} pct`
+                            })()
+                          : scale === 'z' && d0 && d1
+                            ? fmtSigned(zOf(d1, row.score) - zOf(d0, row.s0), 2, 'σ')
+                            : fmtDelta(row.d)}
+                      </span>
+                    )}
                   </div>
                 </li>
               )
